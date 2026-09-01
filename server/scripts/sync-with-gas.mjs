@@ -70,6 +70,32 @@ const key = (o) => JSON.stringify(o);
 // **逃生門**：真的在一般版大量刪班時，`--allow-shrink` 可以放行暴跌那一條；
 // 「0 班」永遠不放行——沒有任何正常情境會讓一般版變成完全沒有班。
 // 沒有逃生門的守門員會變成永久死鎖，而死鎖的人只會去把守門員整條拆掉。
+// 一輪之內允許傳播多少筆刪除。**這是遠端讀壞時的最後一道網**：
+// 若 remoteSanity 被繞過（例如只讀到 30% 而不是 0 筆），那些讀不到的班會被判成
+// 「對面刪了」，於是同步會提議把本機那些班全部刪掉。這條上限讓那件事做不到。
+// 上限刻意不小於 10：日常的畢業班清理一次就可能有 8～10 筆，訂太低會天天卡住。
+export function deletionCap(classCount) {
+  return Math.max(10, Math.floor((classCount || 0) * 0.05));
+}
+
+// 「對面刪了」要連續兩輪都看到才接受。
+//
+// 這個方向的證據是**缺席**（對面沒回傳這一筆），而缺席可以被一次殘缺的讀取偽造出來；
+// 反方向（這邊刪了→推過去）的證據是本機的墓碑，那是一筆確實發生過的人類動作，偽造不出來。
+// **風險不對稱，守門就不對稱。** remoteSanity 擋整份讀壞、deletionCap 擋一輪刪太多，
+// 但「只少回 3%」會從兩張網之間穿過去 —— 這條就是補那個縫。
+//
+// 回傳 { confirmed, pending }：confirmed 是這一輪可以真的刪的，pending 是要寫回狀態檔的。
+export function confirmRemoteDeletes(candidates, previousPending) {
+  const prev = new Set(previousPending || []);
+  const confirmed = [], pending = [];
+  for (const id of candidates || []) {
+    if (prev.has(id)) confirmed.push(id);
+    else pending.push(id);
+  }
+  return { confirmed: confirmed, pending: pending.concat(confirmed) };
+}
+
 export function remoteSanity(remoteCount, baselineCount, opts) {
   const o = opts || {};
   const minRatio = o.minRatio || 0.8;
@@ -187,7 +213,12 @@ export function planSync(localById, remoteById, baselineById, stamps, tombstones
   // 於是每一輪都會把它當成「那邊有、這邊沒有」再接回來一次（2026-08-19 資管系實際發生）。
   const gone = tombstones instanceof Set ? tombstones : new Set(tombstones || []);
   const plan = {
-    pull: [], push: [], conflict: [], createLocal: [], createRemote: [], deletedHere: [],
+    pull: [], push: [], conflict: [], createLocal: [], createRemote: [],
+    // 刪除也是一種更動（2026-09-01 使用者決策），所以它要**雙向傳播**：
+    //   deleteRemote：這邊刪了 → 一般版也刪
+    //   deleteLocal ：一般版刪了 → 這邊也刪
+    // 兩邊的刪除都是軟刪除（墓碑），從後台「已刪除項目」可以還原。
+    deleteRemote: [], deleteLocal: [],
     // `same` 是計數，`sameIds` 是那些 id——基準更新只認「這一輪確定兩邊一致」的，
     // 需要清單而不只是數量。
     same: 0, sameIds: [], missingBaseline: [], idMismatch: [], overwritten: [],
@@ -211,11 +242,41 @@ export function planSync(localById, remoteById, baselineById, stamps, tombstones
     }
 
     if (l && r && key(l) === key(r)) { plan.same++; plan.sameIds.push(lid); continue; }
-    if (l && !r) { plan.createRemote.push(lid); continue; }
+    if (l && !r) {
+      // 「對面沒有」有兩種完全相反的成因，**基準是唯一能分辨的東西**：
+      //   基準沒有這一筆 → 這邊新建的 → 新增到那邊
+      //   基準有這一筆   → 兩邊曾經都有，現在那邊沒了 → **那邊刪掉了**
+      // 分不出來的後果（2026-09-01 查證）：一般版的 deptRosterGet 不回軟刪除的班，
+      // 所以那邊的刪除對同步是隱形的，會被當成「這邊有、那邊沒有」而**在 5 分鐘內
+      // 被重新建回去**，而且是用新 id 建一筆新的——刪除者完全不會知道。
+      const bMissing = (lid && baselineById[lid] !== undefined) ? baselineById[lid] : null;
+      if (bMissing === null) { plan.createRemote.push(lid); continue; }
+      // 那邊刪了。這邊在那之後有沒有改過？改過就不猜——把別人剛改好的東西刪掉
+      // 是最不該自動做的事。
+      if (key(l) !== key(bMissing)) {
+        plan.conflict.push(lid + '（一般版已刪除，但這邊之後又改過）');
+        continue;
+      }
+      plan.deleteLocal.push(lid); continue;
+    }
     if (r && !l) {
-      // 這邊刪掉了、那邊還在 → **不要接回來**。也不主動去刪那邊（跨系統的刪除是不可逆
-      // 動作，要由人決定），只列出來讓人處理。
-      if (gone.has(rid)) { plan.deletedHere.push(rid); continue; }
+      if (gone.has(rid)) {
+        // 這邊刪了、那邊還在 → 把刪除推過去（軟刪除，可還原）。
+        // 但那邊若在這之後又被改過，就交給時間戳裁判：刪除與修改哪一個晚。
+        // 判不出來、或修改比較晚，就都不動——**復活一個系辦故意刪掉的班**是
+        // 2026-08-19 資管系那次的形狀，寧可讓人來決定。
+        const bGone = (baselineById[rid] !== undefined) ? baselineById[rid] : null;
+        if (bGone !== null && key(r) === key(bGone)) { plan.deleteRemote.push(rid); continue; }
+        const verdict = resolveByTimestamp(at.local[rid], at.remote[rid]);
+        if (verdict === 'push') {
+          plan.deleteRemote.push(rid);
+          plan.overwritten.push({ side: '一般版', id: rid, at: at.remote[rid] });
+          continue;
+        }
+        plan.conflict.push(rid + '（這邊已刪除、一般版之後又改過' +
+          (verdict === 'pull' ? '而且比較晚' : '，判不出新舊') + '）');
+        continue;
+      }
       plan.createLocal.push(rid); continue;
     }
 
@@ -312,8 +373,12 @@ async function main() {
 
   let baseline = {};
   let firstRun = false;
-  try { baseline = JSON.parse(fs.readFileSync(baselinePath, 'utf8')).classes || {}; }
-  catch (e) { firstRun = true; }
+  let pendingRemoteDeletes = [];
+  try {
+    const raw = JSON.parse(fs.readFileSync(baselinePath, 'utf8'));
+    baseline = raw.classes || {};
+    pendingRemoteDeletes = raw.pendingRemoteDeletes || [];
+  } catch (e) { firstRun = true; }
 
   // 合理性守門：一般版的回覆不可信時，整輪中止——**不改本機、不推遠端、也不動基準**。
   const sanity = remoteSanity(Object.keys(remoteById).length, Object.keys(baseline).length,
@@ -333,7 +398,12 @@ async function main() {
 
   // 衝突的裁判材料：兩邊各自的最後編輯時間（不進內容比較，只在衝突時用）。
   const stamps = { local: {}, remote: {} };
-  Object.keys(localFull).forEach((k) => { stamps.local[k] = localFull[k].updatedAt || localFull[k].createdAt || ''; });
+  // 已刪除的列用 deletedAt——那才是它最後發生的事。用 updatedAt 會拿「刪除前最後一次
+  // 編輯」去跟對面比，於是「刪除」永遠顯得比對面舊，刪除就永遠推不過去。
+  Object.keys(localFull).forEach((k) => {
+    const c = localFull[k];
+    stamps.local[k] = (c.deleted === true && c.deletedAt) || c.updatedAt || c.createdAt || '';
+  });
   (remote.classes || []).forEach((c) => { stamps.remote[c.id] = c.updatedAt || c.createdAt || ''; });
 
   // 墓碑：本機被刪掉的班（含它們的 id），交給 planSync 才不會每輪把它們接回來。
@@ -343,6 +413,8 @@ async function main() {
   console.log('[sync] 本機 ' + Object.keys(localById).length + ' 班、一般版 ' + Object.keys(remoteById).length + ' 班、相同 ' + plan.same);
   const show = (label, ids) => { if (ids.length) console.log('  ' + label + ' ' + ids.length + '：' + ids.slice(0, 8).join('、') + (ids.length > 8 ? ' …' : '')); };
   show('一般版→快速版（只有那邊改）', plan.pull);
+  show('🗑 這邊刪了 → 一般版也刪（軟刪除，可還原）', plan.deleteRemote);
+  show('🗑 一般版刪了 → 這邊也刪（軟刪除，可還原）', plan.deleteLocal);
   show('快速版→一般版（只有這邊改）', plan.push);
   show('⚠️ 衝突且判不出新舊（兩邊都不動，需人工看）', plan.conflict);
   if (plan.overwritten.length) {
@@ -350,7 +422,6 @@ async function main() {
     plan.overwritten.forEach(function (o) { console.log('     ' + o.id + '：覆蓋掉' + o.side + ' ' + (o.at || '（無時間）') + ' 的版本'); });
   }
   show('一般版有、這邊沒有 → 新增到這邊', plan.createLocal);
-  show('這邊已刪除、一般版還在（不接回來，也不自動刪那邊）', plan.deletedHere);
   show('這邊有、一般版沒有 → 新增到那邊', plan.createRemote);
   show('⚠️ 沒有同步基準、無法判斷（先人工對齊）', plan.missingBaseline);
   show('兩邊 id 不同、靠班名配對起來的（**只避免重複新增，不同步內容**，請人工確認是不是同一班）', plan.idMismatch);
@@ -484,11 +555,30 @@ async function main() {
     console.log('  ⚠️ 名單同步略過：' + e.message);
   }
 
+  // 大量刪除的安全網。刪除現在會**雙向傳播**，所以一個 bug、或一次只讀到一部分的
+  // 回覆，就可能把兩邊的名冊一起清掉。remoteSanity 擋的是「整份讀壞」，這一條擋的是
+  // 「一輪之內要刪掉異常多筆」——兩張網防的是不同的失效模式，都要有。
+  const delCount = plan.deleteRemote.length + plan.deleteLocal.length;
+  const DEL_CAP = deletionCap(Object.keys(localById).length);
+  const massDelete = delCount > DEL_CAP && !process.argv.includes('--allow-mass-delete');
+  if (massDelete) {
+    console.log('  ⛔ 這一輪要傳播 ' + delCount + ' 筆刪除，超過上限 ' + DEL_CAP +
+      '。**這一輪不做任何刪除**（其他同步照常）。確認過真的要刪這麼多，才加 --allow-mass-delete。');
+  }
+  // 「對面刪了」要連續兩輪都看到才動手（見 confirmRemoteDeletes 的說明）。
+  const rd = confirmRemoteDeletes(massDelete ? [] : plan.deleteLocal, pendingRemoteDeletes);
+  if (rd.pending.length !== rd.confirmed.length) {
+    console.log('  ⏳ 一般版少了這幾班，先觀察一輪再決定要不要跟著刪：' +
+      rd.pending.filter((x) => rd.confirmed.indexOf(x) === -1).join('、'));
+  }
+  const doDeleteLocal = rd.confirmed;
+  const doDeleteRemote = massDelete ? [] : plan.deleteRemote;
+
   if (!apply) { console.log('\n[sync] 預演結束，未寫入。加 --apply 才會真的同步。'); return; }
 
   // ① 拉下來（含新增到本機）：改本機檔案
   const pulled = plan.pull.concat(plan.createLocal);
-  if (pulled.length) {
+  if (pulled.length || doDeleteLocal.length) {
     const next = localRaw.slice();
     for (const id of pulled) {
       // id 可能是本機 id（pull）或一般版 id（createLocal）；前者要換成配對到的一般版 id。
@@ -522,12 +612,23 @@ async function main() {
         next[idx] = merged;
       }
     }
+    // 接受一般版的刪除：比照後端 deptRosterDeleteClass 的形狀做**軟刪除**，
+    // 內容整筆留著，從後台「已刪除項目」可以還原。刪掉就找不回來的做法不可以用在同步上。
+    const delNow = new Date().toISOString();
+    for (const id of doDeleteLocal) {
+      const idx = next.findIndex((c) => c && c.id === id);
+      if (idx === -1) continue;
+      next[idx] = Object.assign({}, next[idx], {
+        deleted: true, deletedAt: delNow, deletedBy: env.GAS_ADMIN_EMAIL || 'sync',
+      });
+    }
     const p = path.join(storeDir, 'classes.json');
     fs.copyFileSync(p, p + '.bak-sync-' + new Date().toISOString().replace(/[:.]/g, '-'));
     const tmp = p + '.tmp-' + process.pid;
     fs.writeFileSync(tmp, JSON.stringify(next, null, 2));
     fs.renameSync(tmp, p);
-    console.log('  已更新本機 ' + pulled.length + ' 班');
+    if (pulled.length) console.log('  已更新本機 ' + pulled.length + ' 班');
+    if (doDeleteLocal.length) console.log('  已在本機刪除 ' + doDeleteLocal.length + ' 班（接受一般版的刪除）：' + doDeleteLocal.join('、'));
   }
 
   // ② 推上去：逐筆呼叫 deptRosterUpsertClass（importer 是掛滿所有系的 deptAssistant，寫得動）
@@ -559,6 +660,17 @@ async function main() {
       failed.push(id + '：' + e.message + hint);
     }
   }
+  // 把這邊的刪除推上一般版（軟刪除）。逐筆呼叫、逐筆記結果——某一筆失敗不影響其他筆，
+  // 而失敗的那筆維持舊基準，下一輪會再被認出來。
+  const deletedRemote = [];
+  for (const id of doDeleteRemote) {
+    try {
+      await call({ action: 'deptRosterDeleteClass', rootFolderId: env.GAS_ROOT_FOLDER_ID,
+        sessionToken: token, classId: id });
+      deletedRemote.push(id);
+    } catch (e) { failed.push(id + '：刪除失敗 ' + e.message); }
+  }
+  if (deletedRemote.length) console.log('  已在一般版刪除 ' + deletedRemote.length + ' 班：' + deletedRemote.join('、'));
   if (pushed.length) console.log('  已推上一般版 ' + pushed.length + ' 班');
   if (failed.length) { console.log('  ⚠️ 推送失敗 ' + failed.length + ' 筆：'); failed.slice(0, 8).forEach((f) => console.log('     ' + f)); }
 
@@ -580,7 +692,15 @@ async function main() {
   plan.createRemote.forEach((id) => { if (pushedOk.has(id)) nextBaseline[id] = localById[id]; });
   plan.pull.forEach((id) => { if (pulledOk.has(id)) nextBaseline[id] = remoteById[plan.ridOf[id] || id]; });
   plan.createLocal.forEach((id) => { if (pulledOk.has(id)) nextBaseline[id] = remoteById[id]; });
-  fs.writeFileSync(baselinePath, JSON.stringify({ at: new Date().toISOString(), classes: nextBaseline }, null, 2), { mode: 0o600 });
+  // 傳播成功的刪除：兩邊都沒有這一筆了，基準留著只會變成孤兒。
+  // （只清「真的成功」的——失敗的要留著基準，下一輪才認得出來還沒做完。）
+  deletedRemote.forEach((id) => { delete nextBaseline[id]; });
+  doDeleteLocal.forEach((id) => { delete nextBaseline[id]; });
+  fs.writeFileSync(baselinePath, JSON.stringify({
+    at: new Date().toISOString(), classes: nextBaseline,
+    // 只留「還在觀察中」的；刪掉了、或對面又回來了的都不留。
+    pendingRemoteDeletes: rd.pending.filter((x) => doDeleteLocal.indexOf(x) === -1),
+  }, null, 2), { mode: 0o600 });
   console.log('[sync] 完成（同步基準 ' + Object.keys(nextBaseline).length + ' 班）' +
     (plan.conflict.length ? '；**有 ' + plan.conflict.length + ' 筆衝突未處理**' : ''));
 
@@ -616,6 +736,10 @@ async function main() {
     // 任何人的編輯，每次都寄信只會讓收件者三天後把整條規則丟進垃圾桶（同上面那段註解）。
     // 只報「本機那一版的時間戳比一般版還新」的——那才是「我剛填的東西被換掉了」的形狀。
     pulled: apply ? suspiciousPulls(plan, stamps) : [],
+    // 刪除是破壞性動作，**絕對不可以只留在 journal**。
+    deletedRemote: apply ? deletedRemote : [],
+    deletedLocal: apply ? doDeleteLocal.slice() : [],
+    massDeleteBlocked: massDelete ? delCount : 0,
   });
   if (plan.conflict.length) process.exitCode = 2;
 }
@@ -635,19 +759,25 @@ export function suspiciousPulls(plan, stamps) {
 // **只在「這一批問題跟上次通知的不一樣」時才寄**。每 5 分鐘一輪，同一筆衝突若每輪都寄，
 // 一天就是 288 封，收信的人三天後就會把它整條規則丟進垃圾桶——那等於沒有通知。
 // 問題全部排除時另外寄一封「已排除」，讓人知道可以不用再管了（只寄一次）。
-async function notifyIfChanged({ dataDir, env, cwd, conflicts, pushFailed, overwritten, pulled, aborted }) {
+async function notifyIfChanged({ dataDir, env, cwd, conflicts, pushFailed, overwritten, pulled, aborted,
+                                 deletedRemote, deletedLocal, massDeleteBlocked }) {
   overwritten = overwritten || [];
   pulled = pulled || [];
   aborted = aborted || '';
+  deletedRemote = deletedRemote || [];
+  deletedLocal = deletedLocal || [];
+  massDeleteBlocked = massDeleteBlocked || 0;
   const statePath = path.join(dataDir, 'sync-alert-state.json');
   const signature = JSON.stringify({
     c: conflicts.slice().sort(), f: pushFailed.slice().sort(),
     o: overwritten.map(function (x) { return x.id + '@' + (x.at || ''); }).sort(),
     p: pulled.slice().sort(), a: aborted,
+    dr: deletedRemote.slice().sort(), dl: deletedLocal.slice().sort(), md: massDeleteBlocked,
   });
   let last = '';
   try { last = JSON.parse(fs.readFileSync(statePath, 'utf8')).signature || ''; } catch (e) { last = ''; }
-  const clean = !conflicts.length && !pushFailed.length && !overwritten.length && !pulled.length && !aborted;
+  const clean = !conflicts.length && !pushFailed.length && !overwritten.length && !pulled.length && !aborted
+    && !deletedRemote.length && !deletedLocal.length && !massDeleteBlocked;
   if (signature === last) return;                       // 狀況沒變，不重複打擾
   if (clean && !last) { return; }                        // 一直都正常，不需要報平安
 
@@ -673,6 +803,19 @@ async function notifyIfChanged({ dataDir, env, cwd, conflicts, pushFailed, overw
           ? '【整輪中止】' + aborted + '。\n\n' +
             '為了不拿一份可能殘缺的資料去改動任何一邊，這一輪**完全沒有寫入**（本機、一般版、同步基準都沒動）。' +
             '一般版恢復正常後下一輪會自己接上；若持續出現，請看 journalctl -u scc-tutor-sync。'
+          : '',
+        massDeleteBlocked
+          ? '\n【已擋下大量刪除】這一輪偵測到要傳播 ' + massDeleteBlocked +
+            ' 筆刪除，超過安全上限，**這一輪一筆都沒有刪**。\n\n' +
+            '如果那真的是有人刻意刪了那麼多班，請人工確認後執行一次帶 --allow-mass-delete 的同步；' +
+            '如果不是，請先查為什麼會有這麼多班消失。'
+          : '',
+        (deletedRemote.length || deletedLocal.length)
+          ? '\n【已傳播刪除】刪除也視為一種更動，所以會同步到另一邊（**軟刪除**，' +
+            '從後台「已刪除項目」可以還原）：\n' +
+            (deletedRemote.length ? '  ・在一般版刪除：' + deletedRemote.join('、') + '\n' : '') +
+            (deletedLocal.length ? '  ・在快速版刪除：' + deletedLocal.join('、') + '\n' : '') +
+            '\n若有一筆是誤刪，到後台的「已刪除項目」還原它，下一輪同步會把還原也帶到另一邊。'
           : '',
         pulled.length
           ? '\n【已用一般版的內容蓋掉快速版】這些班在快速版的內容已被換成一般版的版本：\n  ' +
@@ -703,7 +846,9 @@ async function notifyIfChanged({ dataDir, env, cwd, conflicts, pushFailed, overw
       subject: clean ? '【導師名冊系統】同步問題已排除' :
         '【導師名冊系統】名冊同步需要處理（' +
         [aborted ? '整輪中止' : '',
+         massDeleteBlocked ? '擋下大量刪除' : '',
          conflicts.length ? '衝突 ' + conflicts.length : '',
+         (deletedRemote.length + deletedLocal.length) ? '刪除 ' + (deletedRemote.length + deletedLocal.length) : '',
          pulled.length ? '本機被覆蓋 ' + pulled.length : '',
          overwritten.length ? '自動覆蓋 ' + overwritten.length : '',
          pushFailed.length ? '推送失敗 ' + pushFailed.length : '']

@@ -6,7 +6,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert');
-const { planSync, projectClass, planListSync, remoteSanity, suspiciousPulls } = require('node:module')
+const { planSync, projectClass, planListSync, remoteSanity, suspiciousPulls, deletionCap, resolveByTimestamp, confirmRemoteDeletes } = require('node:module')
   .createRequire(__filename)('../server/scripts/sync-with-gas.mjs');
 
 const C = (name, ext) => ({ name: name, displayName: name, deptId: 'D', systemId: null,
@@ -187,16 +187,26 @@ test('🔒 時間戳只當裁判，不進內容比較：內容相同、時間不
   assert.deepEqual(plan.push.concat(plan.pull, plan.conflict, plan.overwritten), []);
 });
 
-test('🔒 本機刪掉的班不會被同步接回來（也不會每輪重報）', () => {
+test('🔒 本機刪掉的班永遠不會被同步接回來', () => {
+  // 2026-08-19 資管系實際發生過：沒有墓碑名單時，刪除看起來就跟「從來沒有過」一樣，
+  // 於是每一輪都被當成「那邊有、這邊沒有」再接回來一次。
   const plan = planSync({}, { X: { name: 'A', tutors: [] } }, {}, undefined, new Set(['X']));
   assert.deepEqual(plan.createLocal, [], '已刪除的班被接回來了');
-  assert.deepEqual(plan.deletedHere, ['X']);
+});
+
+test('🔒 本機刪掉、但沒有基準也沒有時間戳 → 不猜（既不刪那邊也不接回來）', () => {
+  // 2026-09-01 起刪除會傳播，但傳播的前提是「看得出對面那一版是不是我們同步過的」。
+  // 兩者都沒有的時候唯一正確的動作是交給人。
+  const plan = planSync({}, { X: { name: 'A', tutors: [] } }, {}, undefined, new Set(['X']));
+  assert.deepEqual(plan.deleteRemote, []);
+  assert.deepEqual(plan.createLocal, []);
+  assert.equal(plan.conflict.length, 1);
 });
 
 test('沒有墓碑時照舊：那邊有、這邊沒有 → 新增到這邊', () => {
   const plan = planSync({}, { X: { name: 'A', tutors: [] } }, {}, undefined, new Set());
   assert.deepEqual(plan.createLocal, ['X']);
-  assert.deepEqual(plan.deletedHere, []);
+  assert.deepEqual(plan.deleteRemote, [], '沒有墓碑就不是刪除');
 });
 
 // ── 名單既有列的對齊（2026-08-19 事故的直接對策）────────────────────────────
@@ -301,12 +311,32 @@ test('🔒 planSync 要回報「兩邊已一致」的 id 清單，不只回報�
     '基準更新要靠這份清單當白名單；只有數量的話就只能回去掃「全部本機班」，那正是事故的成因');
 });
 
-test('🔒 遠端讀成空的時候，planSync 不可以產出任何「拉下來」的動作', () => {
-  // 守門員擋在前面，但就算有人日後把守門員拆掉，這一輪至少不該有東西被拉回來蓋掉本機。
+test('🔒 遠端讀成空：不會有東西被拉回來蓋掉本機（本機被改過的更會被判成衝突）', () => {
   const p = planSync({ a: C('一', '8194') }, {}, { a: C('一') });
   assert.deepEqual(p.pull, []);
   assert.deepEqual(p.createLocal, []);
-  assert.deepEqual(p.createRemote, ['a'], '本機的班會被當成「那邊沒有」——這就是為什麼守門員必須擋在前面');
+  assert.deepEqual(p.deleteLocal, [], '本機自己改過的，不可以因為對面讀不到就刪掉');
+  assert.equal(p.conflict.length, 1);
+});
+
+test('🔒 遠端讀成空是災難級輸入：它會提議刪掉本機全部班 —— 兩張網都必須在', () => {
+  // 這條測的是**危險本身**，不是安全。基準有、對面沒有、本機沒改過 → 判為「對面刪了」。
+  // 遠端如果整份讀壞，這個判斷會套用到每一班。所以：
+  //   第一張網 remoteSanity（0 班／暴跌就整輪中止）
+  //   第二張網 deletionCap（一輪能傳播的刪除筆數上限）
+  // 少任何一張，一次殘缺的回覆就會清空整份名冊。
+  const local = {}, base = {};
+  for (let i = 0; i < 378; i++) { local['c' + i] = C('班' + i); base['c' + i] = C('班' + i); }
+  const p = planSync(local, {}, base);
+  assert.equal(p.deleteLocal.length, 378, '這就是那個危險');
+  assert.equal(remoteSanity(0, 378).ok, false, '第一張網要擋下來');
+  assert.ok(p.deleteLocal.length > deletionCap(378), '第二張網也要擋下來');
+});
+
+test('刪除上限：不小於 10，且隨規模成長（日常畢業班清理不該天天卡住）', () => {
+  assert.equal(deletionCap(378), 18);
+  assert.equal(deletionCap(100), 10, '小規模時仍給 10 的餘裕');
+  assert.equal(deletionCap(0), 10);
 });
 
 test('🔒 班數暴跌有逃生門，但「0 班」永遠不放行（否則守門員會被整條拆掉）', () => {
@@ -329,4 +359,90 @@ test('suspiciousPulls：兩邊 id 不同時要用配對到的遠端 id 去查時
   const plan = { pull: ['本機甲'], ridOf: { 本機甲: '遠端乙' } };
   const stamps = { local: { 本機甲: '2026-09-01T00:00:00Z' }, remote: { 遠端乙: '2026-08-01T00:00:00Z' } };
   assert.deepEqual(suspiciousPulls(plan, stamps), ['本機甲']);
+});
+
+// ── 刪除也是一種更動，要雙向傳播（2026-09-01 使用者決策）────────────────────────
+// 一般版的 deptRosterGet **不回軟刪除的班**，所以「那邊刪了」與「這邊新建的」在資料上
+// 長得一模一樣。基準是唯一能分辨的東西——分不出來的話，一般版的刪除會在 5 分鐘內
+// 被同步重新建回去，而刪除的人完全不會知道。
+
+const DEL = (name, ext) => Object.assign(C(name, ext), {});
+
+test('🔒 那邊沒有＋基準也沒有 → 這邊新建的，新增到那邊（不是刪除）', () => {
+  const p = planSync({ a: DEL('一') }, {}, {});
+  assert.deepEqual(p.createRemote, ['a']);
+  assert.deepEqual(p.deleteLocal, [], '沒有基準就不可以判成「那邊刪了」');
+});
+
+test('🔒 那邊沒有＋基準有＋這邊沒改過 → 那邊刪了，這邊也刪', () => {
+  const p = planSync({ a: DEL('一') }, {}, { a: DEL('一') });
+  assert.deepEqual(p.deleteLocal, ['a']);
+  assert.deepEqual(p.createRemote, [], '不可以把對面刪掉的班重新建回去');
+});
+
+test('🔒 那邊刪了、但這邊之後又改過 → 判為衝突，不刪（不可以刪掉別人剛改的）', () => {
+  const p = planSync({ a: DEL('一', '7540') }, {}, { a: DEL('一') });
+  assert.deepEqual(p.deleteLocal, []);
+  assert.equal(p.conflict.length, 1);
+  assert.match(p.conflict[0], /一般版已刪除/);
+});
+
+test('🔒 這邊刪了、那邊還在且沒改過 → 把刪除推過去', () => {
+  const p = planSync({}, { a: DEL('一') }, { a: DEL('一') }, null, ['a']);
+  assert.deepEqual(p.deleteRemote, ['a']);
+  assert.deepEqual(p.createLocal, [], '有墓碑就不可以再接回來');
+});
+
+test('🔒 這邊刪了、那邊之後又改過：刪除比較晚 → 推刪除；修改比較晚 → 不動', () => {
+  const later = { local: { a: '2026-09-01T10:00:00Z' }, remote: { a: '2026-08-20T00:00:00Z' } };
+  const p1 = planSync({}, { a: DEL('一', '9') }, { a: DEL('一') }, later, ['a']);
+  assert.deepEqual(p1.deleteRemote, ['a'], '刪除比較晚 → 刪除贏');
+
+  const earlier = { local: { a: '2026-08-20T00:00:00Z' }, remote: { a: '2026-09-01T10:00:00Z' } };
+  const p2 = planSync({}, { a: DEL('一', '9') }, { a: DEL('一') }, earlier, ['a']);
+  assert.deepEqual(p2.deleteRemote, [], '修改比較晚 → 不自動復活也不自動刪，交給人');
+  assert.equal(p2.conflict.length, 1);
+});
+
+test('🔒 沒有墓碑時，那邊有、這邊沒有 → 照舊是「新增到這邊」，不會誤判成刪除', () => {
+  const p = planSync({}, { a: DEL('一') }, { a: DEL('一') });
+  assert.deepEqual(p.createLocal, ['a']);
+  assert.deepEqual(p.deleteRemote, []);
+});
+
+test('已刪除的列，時間戳要用 deletedAt 才不會永遠顯得比對面舊', () => {
+  // 這條測的是呼叫端的組法（stamps.local 用 deletedAt），這裡直接驗證裁判會怎麼判：
+  assert.equal(resolveByTimestamp('2026-09-01T10:00:00Z', '2026-08-20T00:00:00Z'), 'push');
+  assert.equal(resolveByTimestamp('2026-08-20T00:00:00Z', '2026-09-01T10:00:00Z'), 'pull');
+});
+
+// ── 「對面刪了」要連續兩輪都看到才接受 ─────────────────────────────────────────
+// 這個方向的證據是「對面沒回傳」——那是缺席，而缺席可以被一次殘缺的讀取偽造。
+// remoteSanity 擋整份讀壞、deletionCap 擋一輪刪太多，但「只少回 3%」會從兩張網之間
+// 穿過去（378 班少 11 筆 < 上限 18）。這一條就是補那個縫。
+
+test('🔒 第一次看到「對面沒有」只觀察不刪，第二輪才真的刪', () => {
+  const r1 = confirmRemoteDeletes(['a', 'b'], []);
+  assert.deepEqual(r1.confirmed, [], '第一輪一筆都不能刪');
+  assert.deepEqual(r1.pending.slice().sort(), ['a', 'b']);
+
+  const r2 = confirmRemoteDeletes(['a', 'b'], r1.pending);
+  assert.deepEqual(r2.confirmed.slice().sort(), ['a', 'b'], '連續兩輪都看到 → 接受');
+});
+
+test('🔒 對面下一輪又回來了 → 不刪，而且要從觀察名單移除（不可以累積成定時炸彈）', () => {
+  const r1 = confirmRemoteDeletes(['a'], []);
+  const r2 = confirmRemoteDeletes([], r1.pending);   // 這一輪對面又有 a 了
+  assert.deepEqual(r2.confirmed, []);
+  assert.deepEqual(r2.pending, [], '觀察名單要清掉，不然它會一直等著下次發作');
+});
+
+test('🔒 一次殘缺讀取穿過 remoteSanity 與 deletionCap 時，這條是最後一道網', () => {
+  // 378 班的系統少回 11 筆：暴跌只有 2.9%（過得了 remoteSanity）、
+  // 11 < 上限 18（過得了 deletionCap）——只有「連續兩輪」擋得住。
+  const missing = [];
+  for (let i = 0; i < 11; i++) missing.push('c' + i);
+  assert.equal(remoteSanity(367, 378).ok, true, '第一張網放行（這就是問題所在）');
+  assert.ok(missing.length < deletionCap(378), '第二張網也放行');
+  assert.deepEqual(confirmRemoteDeletes(missing, []).confirmed, [], '第三張網要擋下來');
 });
