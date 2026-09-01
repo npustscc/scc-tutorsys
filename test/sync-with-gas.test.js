@@ -6,7 +6,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert');
-const { planSync, projectClass, planListSync } = require('node:module')
+const { planSync, projectClass, planListSync, remoteSanity, suspiciousPulls } = require('node:module')
   .createRequire(__filename)('../server/scripts/sync-with-gas.mjs');
 
 const C = (name, ext) => ({ name: name, displayName: name, deptId: 'D', systemId: null,
@@ -265,4 +265,68 @@ test('名單：真的被停用時仍要判成不同', () => {
     [{ email: 'a@x.com', ext: '1', disabled: true, updatedAt: '2026-08-19T01:00:00Z' }],
   );
   assert.deepEqual(p.push, ['a@x.com']);
+});
+
+// ── 2026-09-01 事故的回歸測試 ────────────────────────────────────────────────
+// 科技農業的助理 8/31 填好 8 位導師的分機與手機，9/1 00:07 被同步拉回 8/25 的舊值。
+// 成因是兩層：①一般版回報 0 班被當成事實 ②基準用黑名單（掃全部本機班）而不是白名單，
+// 於是沒有真的同步成功的筆也被宣告「已同步」，下一輪就反過來把本機蓋掉。
+// 這兩條各自都足以造成災情，所以各自要有測試。
+
+test('🔒 一般版回報 0 班 → 判為不可信，整輪不得動作', () => {
+  const r = remoteSanity(0, 392);
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /0 班/);
+  // 連第一次跑（還沒有基準）也一樣不准放行——沒有基準不代表遠端真的是空的
+  assert.equal(remoteSanity(0, 0).ok, false);
+});
+
+test('🔒 一般版班數暴跌超過 20% → 也判為不可信（只讀到一部分）', () => {
+  assert.equal(remoteSanity(300, 392).ok, false, '300/392 少了 23%，要擋');
+  assert.equal(remoteSanity(320, 392).ok, true, '320/392 只少 18%，屬正常增刪');
+  assert.equal(remoteSanity(392, 392).ok, true);
+  assert.equal(remoteSanity(400, 392).ok, true, '變多不是危險訊號');
+});
+
+test('沒有基準時只擋 0 班，不拿比例去猜', () => {
+  assert.equal(remoteSanity(1, 0).ok, true);
+  assert.equal(remoteSanity(384, 0).ok, true);
+});
+
+test('🔒 planSync 要回報「兩邊已一致」的 id 清單，不只回報數量', () => {
+  const p = planSync({ a: C('一'), b: C('二') }, { a: C('一'), b: C('二') },
+    { a: C('一'), b: C('二') });
+  assert.equal(p.same, 2);
+  assert.deepEqual(p.sameIds.slice().sort(), ['a', 'b'],
+    '基準更新要靠這份清單當白名單；只有數量的話就只能回去掃「全部本機班」，那正是事故的成因');
+});
+
+test('🔒 遠端讀成空的時候，planSync 不可以產出任何「拉下來」的動作', () => {
+  // 守門員擋在前面，但就算有人日後把守門員拆掉，這一輪至少不該有東西被拉回來蓋掉本機。
+  const p = planSync({ a: C('一', '8194') }, {}, { a: C('一') });
+  assert.deepEqual(p.pull, []);
+  assert.deepEqual(p.createLocal, []);
+  assert.deepEqual(p.createRemote, ['a'], '本機的班會被當成「那邊沒有」——這就是為什麼守門員必須擋在前面');
+});
+
+test('🔒 班數暴跌有逃生門，但「0 班」永遠不放行（否則守門員會被整條拆掉）', () => {
+  assert.equal(remoteSanity(300, 392).ok, false);
+  assert.equal(remoteSanity(300, 392, { allowShrink: true }).ok, true, '人工確認過就要放得過');
+  assert.equal(remoteSanity(0, 392, { allowShrink: true }).ok, false, '0 班連放行旗標也不能過');
+});
+
+test('🔒 正常拉取不寄警示信，只有「本機那一版比較新」才寄', () => {
+  const plan = { pull: ['a', 'b', 'c'], ridOf: {} };
+  const stamps = {
+    local:  { a: '2026-09-01T06:00:00Z', b: '2026-08-20T00:00:00Z', c: '' },
+    remote: { a: '2026-08-25T00:00:00Z', b: '2026-08-31T00:00:00Z', c: '2026-08-31T00:00:00Z' },
+  };
+  assert.deepEqual(suspiciousPulls(plan, stamps), ['a'],
+    'b 是一般版比較新（正常拉取）、c 判不出來；每次拉取都寄信會讓收件者把整條規則丟進垃圾桶');
+});
+
+test('suspiciousPulls：兩邊 id 不同時要用配對到的遠端 id 去查時間戳', () => {
+  const plan = { pull: ['本機甲'], ridOf: { 本機甲: '遠端乙' } };
+  const stamps = { local: { 本機甲: '2026-09-01T00:00:00Z' }, remote: { 遠端乙: '2026-08-01T00:00:00Z' } };
+  assert.deepEqual(suspiciousPulls(plan, stamps), ['本機甲']);
 });

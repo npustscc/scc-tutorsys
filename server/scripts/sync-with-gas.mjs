@@ -55,6 +55,38 @@ export function projectClass(c) {
 }
 const key = (o) => JSON.stringify(o);
 
+// 一般版讀不到／讀到殘缺時的守門員。
+//
+// `(remote.classes || [])` 會把「沒讀到」靜靜折成「那邊是空的」，而空的那一邊會讓整輪
+// 變成「把本機所有班都新增到那邊」，並把同步基準寫成本機的值——下一輪一般版恢復正常，
+// 那些筆就變成「只有那邊改」，於是本機的編輯被安靜地拉回舊值。
+// **2026-09-01 科技農業就是這樣掉的**：助理 8/31 14:0x 填好 8 位導師的分機與手機，
+// 8/31 23:43 一般版回報 0 班，9/1 00:07 那一輪就把它們全部拉回 8/25 的舊內容
+// （而 updatedAt 還留在 14:0x，所以畫面上看起來像「資料自己消失」）。
+// 這種事從 8/19 到 9/1 共發生 49 次，只是以前剛好沒人在那個時間點編輯。
+//
+// 判準刻意保守：**寧可整輪不做事，也不要拿一份可能殘缺的遠端資料去改本機或改基準。**
+// 真的要從零建立一般版的資料時用 import/push 手動做一次，不要靠這支自動跑。
+// **逃生門**：真的在一般版大量刪班時，`--allow-shrink` 可以放行暴跌那一條；
+// 「0 班」永遠不放行——沒有任何正常情境會讓一般版變成完全沒有班。
+// 沒有逃生門的守門員會變成永久死鎖，而死鎖的人只會去把守門員整條拆掉。
+export function remoteSanity(remoteCount, baselineCount, opts) {
+  const o = opts || {};
+  const minRatio = o.minRatio || 0.8;
+  if (!(remoteCount > 0)) {
+    return { ok: false, reason: '一般版回報 0 班（多半是它自己讀取失敗）' };
+  }
+  if (!o.allowShrink && baselineCount > 0 && remoteCount < Math.floor(baselineCount * minRatio)) {
+    return {
+      ok: false,
+      reason: '一般版只回報 ' + remoteCount + ' 班，同步基準有 ' + baselineCount +
+        ' 班（少了超過 ' + Math.round((1 - minRatio) * 100) + '%，多半是它只讀到一部分）' +
+        '。確定那邊真的刪了那麼多班，才用 --allow-shrink 放行',
+    };
+  }
+  return { ok: true };
+}
+
 // 配對兩邊的班級（純函式）。**先用 id 配，配不到的再用「系所＋班名」配**。
 //
 // 為什麼需要第二把鑰匙：同一個班可能在兩邊各自被建立過，而 id 是由系所＋班名衍生的、
@@ -156,7 +188,9 @@ export function planSync(localById, remoteById, baselineById, stamps, tombstones
   const gone = tombstones instanceof Set ? tombstones : new Set(tombstones || []);
   const plan = {
     pull: [], push: [], conflict: [], createLocal: [], createRemote: [], deletedHere: [],
-    same: 0, missingBaseline: [], idMismatch: [], overwritten: [],
+    // `same` 是計數，`sameIds` 是那些 id——基準更新只認「這一輪確定兩邊一致」的，
+    // 需要清單而不只是數量。
+    same: 0, sameIds: [], missingBaseline: [], idMismatch: [], overwritten: [],
     // 本機 id → 一般版 id 的對照。名字配對出來的那些兩邊 id 不同，**推送必須用對方的 id**，
     // 拿本機 id 去打會得到 class not found。
     ridOf: {},
@@ -176,7 +210,7 @@ export function planSync(localById, remoteById, baselineById, stamps, tombstones
       continue;
     }
 
-    if (l && r && key(l) === key(r)) { plan.same++; continue; }
+    if (l && r && key(l) === key(r)) { plan.same++; plan.sameIds.push(lid); continue; }
     if (l && !r) { plan.createRemote.push(lid); continue; }
     if (r && !l) {
       // 這邊刪掉了、那邊還在 → **不要接回來**。也不主動去刪那邊（跨系統的刪除是不可逆
@@ -280,6 +314,22 @@ async function main() {
   let firstRun = false;
   try { baseline = JSON.parse(fs.readFileSync(baselinePath, 'utf8')).classes || {}; }
   catch (e) { firstRun = true; }
+
+  // 合理性守門：一般版的回覆不可信時，整輪中止——**不改本機、不推遠端、也不動基準**。
+  const sanity = remoteSanity(Object.keys(remoteById).length, Object.keys(baseline).length,
+    { allowShrink: process.argv.includes('--allow-shrink') });
+  if (!sanity.ok) {
+    console.log('[sync] ⛔ ' + sanity.reason + '。這一輪完全不動作（本機、一般版、同步基準都不寫）。');
+    // 預演不寄信、也不寫警示狀態檔——預演的定義就是「一個字都不寫」。
+    if (apply) {
+      await notifyIfChanged({
+        dataDir, env, cwd, conflicts: [], pushFailed: [], overwritten: [], pulled: [],
+        aborted: sanity.reason,
+      });
+    }
+    process.exitCode = 3;
+    return;
+  }
 
   // 衝突的裁判材料：兩邊各自的最後編輯時間（不進內容比較，只在衝突時用）。
   const stamps = { local: {}, remote: {} };
@@ -462,6 +512,13 @@ async function main() {
             advisees: remoteAdv !== '' ? remoteAdv : ((keep && keep.advisees != null) ? String(keep.advisees) : ''),
           };
         });
+        // 內容既然換成一般版的，時間戳也要跟著換。留著本機舊的 updatedAt 會產生
+        // 「畫面說某人 14:04 改過、內容卻是 8/25 的」這種查不出來的假象——2026-09-01
+        // 科技農業的災情之所以像「資料自己消失」，一半原因就是這裡沒有換。
+        merged.updatedAt = r.updatedAt || new Date().toISOString();
+        merged.updatedBy = r.updatedBy || '';
+        merged.syncedFrom = '一般版';
+        merged.syncedAt = new Date().toISOString();
         next[idx] = merged;
       }
     }
@@ -505,16 +562,24 @@ async function main() {
   if (pushed.length) console.log('  已推上一般版 ' + pushed.length + ' 班');
   if (failed.length) { console.log('  ⚠️ 推送失敗 ' + failed.length + ' 筆：'); failed.slice(0, 8).forEach((f) => console.log('     ' + f)); }
 
-  // ③ 更新基準：**只把這一輪真的處理完的納入**。衝突與推送失敗的維持舊基準，
-  //    下一輪才會再被認出來（把它們寫進基準等於宣告「已同步」，那是說謊）。
+  // ③ 更新基準：**只把「這一輪確定兩邊已經一致」的納入**（白名單，不是黑名單）。
+  //
+  //    舊寫法掃的是 `Object.keys(localById)`（全部本機班），只排除衝突／推送失敗／沒基準。
+  //    於是「一般版讀成 0 班」的那一輪把本機 380 班全宣告成「已同步」——即使那些推送
+  //    根本沒有在一般版生效。下一輪一般版恢復正常，它們就變成「只有那邊改」，
+  //    本機的編輯被拉回舊值。2026-09-01 科技農業的 8 位導師就是這樣掉的。
+  //
+  //    白名單只有五種：兩邊本來就一致、推送成功、新增到遠端成功、拉下來、新增到本機。
+  //    其餘（衝突、推送失敗、沒有基準、靠班名配對的、只有一邊有而沒處理的）一律**維持舊基準**，
+  //    下一輪才會再被認出來——把沒處理完的寫進基準等於宣告「已同步」，那是說謊。
   const nextBaseline = Object.assign({}, baseline);
-  Object.keys(localById).forEach((id) => {
-    if (plan.conflict.includes(id)) return;
-    if (failed.some((f) => f.startsWith(id + '：'))) return;
-    if (plan.missingBaseline.includes(id)) return;
-    nextBaseline[id] = pulled.includes(id) ? remoteById[plan.ridOf[id] || id] : localById[id];
-  });
-  plan.createLocal.forEach((id) => { nextBaseline[id] = remoteById[id]; });
+  const pushedOk = new Set(pushed);
+  const pulledOk = new Set(pulled);
+  plan.sameIds.forEach((id) => { nextBaseline[id] = localById[id]; });
+  plan.push.forEach((id) => { if (pushedOk.has(id)) nextBaseline[id] = localById[id]; });
+  plan.createRemote.forEach((id) => { if (pushedOk.has(id)) nextBaseline[id] = localById[id]; });
+  plan.pull.forEach((id) => { if (pulledOk.has(id)) nextBaseline[id] = remoteById[plan.ridOf[id] || id]; });
+  plan.createLocal.forEach((id) => { if (pulledOk.has(id)) nextBaseline[id] = remoteById[id]; });
   fs.writeFileSync(baselinePath, JSON.stringify({ at: new Date().toISOString(), classes: nextBaseline }, null, 2), { mode: 0o600 });
   console.log('[sync] 完成（同步基準 ' + Object.keys(nextBaseline).length + ' 班）' +
     (plan.conflict.length ? '；**有 ' + plan.conflict.length + ' 筆衝突未處理**' : ''));
@@ -544,8 +609,25 @@ async function main() {
     conflicts: plan.conflict,
     pushFailed: failed,
     overwritten: apply ? plan.overwritten : [],
+    // 「拉回來蓋掉本機」以前完全不會進通知信——2026-09-01 那一輪確實寄了信，
+    // 但信裡只寫「推送失敗」，一個字都沒提它剛剛蓋掉了 6 個班的內容。
+    //
+    // 但**不是每次拉取都要報**：`plan.pull` 的定義是「本機沒改過」，正常拉取沒有吃掉
+    // 任何人的編輯，每次都寄信只會讓收件者三天後把整條規則丟進垃圾桶（同上面那段註解）。
+    // 只報「本機那一版的時間戳比一般版還新」的——那才是「我剛填的東西被換掉了」的形狀。
+    pulled: apply ? suspiciousPulls(plan, stamps) : [],
   });
   if (plan.conflict.length) process.exitCode = 2;
+}
+
+// 拉取之中「看起來吃掉了本機較新版本」的那些。兩邊都有時間戳、而本機的更新才報。
+export function suspiciousPulls(plan, stamps) {
+  const at = stamps || { local: {}, remote: {} };
+  return (plan.pull || []).filter(function (lid) {
+    const lo = at.local[lid] || '';
+    const ro = at.remote[(plan.ridOf || {})[lid] || lid] || '';
+    return lo !== '' && ro !== '' && lo > ro;
+  });
 }
 
 // 衝突／推送失敗要寄信通知——不然它只留在 journal，而沒有人會主動去看 journal。
@@ -553,16 +635,19 @@ async function main() {
 // **只在「這一批問題跟上次通知的不一樣」時才寄**。每 5 分鐘一輪，同一筆衝突若每輪都寄，
 // 一天就是 288 封，收信的人三天後就會把它整條規則丟進垃圾桶——那等於沒有通知。
 // 問題全部排除時另外寄一封「已排除」，讓人知道可以不用再管了（只寄一次）。
-async function notifyIfChanged({ dataDir, env, cwd, conflicts, pushFailed, overwritten }) {
+async function notifyIfChanged({ dataDir, env, cwd, conflicts, pushFailed, overwritten, pulled, aborted }) {
   overwritten = overwritten || [];
+  pulled = pulled || [];
+  aborted = aborted || '';
   const statePath = path.join(dataDir, 'sync-alert-state.json');
   const signature = JSON.stringify({
     c: conflicts.slice().sort(), f: pushFailed.slice().sort(),
     o: overwritten.map(function (x) { return x.id + '@' + (x.at || ''); }).sort(),
+    p: pulled.slice().sort(), a: aborted,
   });
   let last = '';
   try { last = JSON.parse(fs.readFileSync(statePath, 'utf8')).signature || ''; } catch (e) { last = ''; }
-  const clean = !conflicts.length && !pushFailed.length && !overwritten.length;
+  const clean = !conflicts.length && !pushFailed.length && !overwritten.length && !pulled.length && !aborted;
   if (signature === last) return;                       // 狀況沒變，不重複打擾
   if (clean && !last) { return; }                        // 一直都正常，不需要報平安
 
@@ -584,6 +669,16 @@ async function notifyIfChanged({ dataDir, env, cwd, conflicts, pushFailed, overw
     ? ['先前回報的名冊同步問題已經全部排除，兩邊目前一致。', '', '（此信由系統自動寄出，不需回覆）']
     : [
         '一般版與快速版的名冊同步遇到需要人處理的狀況：', '',
+        aborted
+          ? '【整輪中止】' + aborted + '。\n\n' +
+            '為了不拿一份可能殘缺的資料去改動任何一邊，這一輪**完全沒有寫入**（本機、一般版、同步基準都沒動）。' +
+            '一般版恢復正常後下一輪會自己接上；若持續出現，請看 journalctl -u scc-tutor-sync。'
+          : '',
+        pulled.length
+          ? '\n【已用一般版的內容蓋掉快速版】這些班在快速版的內容已被換成一般版的版本：\n  ' +
+            pulled.join('\n  ') +
+            '\n\n若快速版那邊才是剛剛填好的正確內容，請重新輸入一次（並確認一般版沒有另一個人在改同一班）。'
+          : '',
         conflicts.length
           ? '【衝突】同一個班在兩邊都被改過，內容不一樣。系統**兩邊都沒有動**，等人決定要留哪一邊：\n  ' +
             conflicts.join('\n  ') +
@@ -607,7 +702,9 @@ async function notifyIfChanged({ dataDir, env, cwd, conflicts, pushFailed, overw
       // 而收件者只從標題判斷要不要點開。
       subject: clean ? '【導師名冊系統】同步問題已排除' :
         '【導師名冊系統】名冊同步需要處理（' +
-        [conflicts.length ? '衝突 ' + conflicts.length : '',
+        [aborted ? '整輪中止' : '',
+         conflicts.length ? '衝突 ' + conflicts.length : '',
+         pulled.length ? '本機被覆蓋 ' + pulled.length : '',
          overwritten.length ? '自動覆蓋 ' + overwritten.length : '',
          pushFailed.length ? '推送失敗 ' + pushFailed.length : '']
           .filter(Boolean).join('、') + '）',
