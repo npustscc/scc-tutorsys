@@ -6,7 +6,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert');
-const { planSync, projectClass, planListSync, remoteSanity, suspiciousPulls, deletionCap, resolveByTimestamp, confirmRemoteDeletes } = require('node:module')
+const { planSync, projectClass, planListSync, remoteSanity, suspiciousPulls, deletionCap, resolveByTimestamp, confirmRemoteDeletes, escalation } = require('node:module')
   .createRequire(__filename)('../server/scripts/sync-with-gas.mjs');
 
 const C = (name, ext) => ({ name: name, displayName: name, deptId: 'D', systemId: null,
@@ -400,8 +400,8 @@ test('🔒 這邊刪了、那邊之後又改過：刪除比較晚 → 推刪除�
 
   const earlier = { local: { a: '2026-08-20T00:00:00Z' }, remote: { a: '2026-09-01T10:00:00Z' } };
   const p2 = planSync({}, { a: DEL('一', '9') }, { a: DEL('一') }, earlier, ['a']);
-  assert.deepEqual(p2.deleteRemote, [], '修改比較晚 → 不自動復活也不自動刪，交給人');
-  assert.equal(p2.conflict.length, 1);
+  assert.deepEqual(p2.deleteRemote, [], '修改比較晚 → 刪除不贏');
+  assert.deepEqual(p2.undeleteLocal, ['a'], '修改比較晚 → 修改贏，復活它');
 });
 
 test('🔒 沒有墓碑時，那邊有、這邊沒有 → 照舊是「新增到這邊」，不會誤判成刪除', () => {
@@ -445,4 +445,48 @@ test('🔒 一次殘缺讀取穿過 remoteSanity 與 deletionCap 時，這條是
   assert.equal(remoteSanity(367, 378).ok, true, '第一張網放行（這就是問題所在）');
   assert.ok(missing.length < deletionCap(378), '第二張網也放行');
   assert.deepEqual(confirmRemoteDeletes(missing, []).confirmed, [], '第三張網要擋下來');
+});
+
+// ── 純粹的「最後寫入者贏」，刪除也算一次寫入（2026-09-01 使用者決策）───────────
+// 原本在「刪除 vs 之後的修改」這個角落選了保守凍結，使用者指出那與規則不符：
+// 有時間戳就照時間戳，只有真的判不出新舊時才凍結。
+
+test('🔒 這邊刪了、那邊之後又改過且比較晚 → 修改贏，在這邊復活', () => {
+  const stamps = { local: { a: '2026-08-20T00:00:00Z' }, remote: { a: '2026-09-01T10:00:00Z' } };
+  const p = planSync({}, { a: C('一', '9') }, { a: C('一') }, stamps, ['a']);
+  assert.deepEqual(p.undeleteLocal, ['a'], '比刪除更新的編輯不可以被丟掉');
+  assert.deepEqual(p.deleteRemote, []);
+  assert.deepEqual(p.conflict, []);
+  assert.equal(p.overwritten.length, 1, '覆蓋掉快速版的哪一版，要說出來');
+});
+
+test('🔒 這邊刪了、那邊之後又改過但比較早 → 刪除贏', () => {
+  const stamps = { local: { a: '2026-09-01T10:00:00Z' }, remote: { a: '2026-08-20T00:00:00Z' } };
+  const p = planSync({}, { a: C('一', '9') }, { a: C('一') }, stamps, ['a']);
+  assert.deepEqual(p.deleteRemote, ['a']);
+  assert.deepEqual(p.undeleteLocal, []);
+});
+
+test('🔒 兩邊都缺時間戳 → 沒有「最後」可言，才凍結', () => {
+  const p = planSync({}, { a: C('一', '9') }, { a: C('一') }, undefined, ['a']);
+  assert.deepEqual([p.deleteRemote, p.undeleteLocal], [[], []]);
+  assert.equal(p.conflict.length, 1);
+});
+
+// ── 同一個問題持續沒解決要重喊（2026-08-31：連續失敗 109 輪只寄了一封信）────────
+
+test('🔒 問題持續 1 小時後要重喊一次，之後每 6 小時', () => {
+  const H = 3600000;
+  const since = 0;
+  assert.equal(escalation(30 * 60 * 1000, since, since, 0).repeat, false, '半小時內不吵');
+  assert.equal(escalation(1 * H, since, since, 0).repeat, true, '滿 1 小時 → 重喊');
+  assert.equal(escalation(1 * H, since, since, 0).hours, 1);
+  // 已經喊過一次（repeats=1，上次喊在第 1 小時）→ 要再等 6 小時
+  assert.equal(escalation(5 * H, since, 1 * H, 1).repeat, false);
+  assert.equal(escalation(7 * H, since, 1 * H, 1).repeat, true);
+  assert.equal(escalation(7 * H, since, 1 * H, 1).hours, 7, '標題要寫「持續 7 小時」');
+});
+
+test('沒有起始時間就不重喊（避免舊格式的狀態檔造成連環信）', () => {
+  assert.equal(escalation(Date.now(), NaN, NaN, 0).repeat, false);
 });

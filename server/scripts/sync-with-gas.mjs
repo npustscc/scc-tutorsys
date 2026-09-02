@@ -219,6 +219,9 @@ export function planSync(localById, remoteById, baselineById, stamps, tombstones
     //   deleteLocal ：一般版刪了 → 這邊也刪
     // 兩邊的刪除都是軟刪除（墓碑），從後台「已刪除項目」可以還原。
     deleteRemote: [], deleteLocal: [],
+    // 這邊刪了、但那邊在那之後又改過而且比較晚 → 依「最後寫入者贏」，修改贏，
+    // 所以要把它在這邊復活並接受那邊的內容。
+    undeleteLocal: [],
     // `same` 是計數，`sameIds` 是那些 id——基準更新只認「這一輪確定兩邊一致」的，
     // 需要清單而不只是數量。
     same: 0, sameIds: [], missingBaseline: [], idMismatch: [], overwritten: [],
@@ -261,10 +264,11 @@ export function planSync(localById, remoteById, baselineById, stamps, tombstones
     }
     if (r && !l) {
       if (gone.has(rid)) {
-        // 這邊刪了、那邊還在 → 把刪除推過去（軟刪除，可還原）。
-        // 但那邊若在這之後又被改過，就交給時間戳裁判：刪除與修改哪一個晚。
-        // 判不出來、或修改比較晚，就都不動——**復活一個系辦故意刪掉的班**是
-        // 2026-08-19 資管系那次的形狀，寧可讓人來決定。
+        // 這邊刪了、那邊還在。**規則是「最後寫入者贏」，而刪除也是一次寫入**
+        // （2026-09-01 使用者決策）。所以：
+        //   那邊自從上次同步後沒動過 → 這邊的刪除是唯一的新動作 → 推刪除
+        //   兩邊都有新動作 → 比時間戳：刪除比較晚就刪那邊，修改比較晚就把它復活
+        //   判不出新舊（缺時間戳）→ 才凍結，因為那時沒有「最後」可言
         const bGone = (baselineById[rid] !== undefined) ? baselineById[rid] : null;
         if (bGone !== null && key(r) === key(bGone)) { plan.deleteRemote.push(rid); continue; }
         const verdict = resolveByTimestamp(at.local[rid], at.remote[rid]);
@@ -273,8 +277,14 @@ export function planSync(localById, remoteById, baselineById, stamps, tombstones
           plan.overwritten.push({ side: '一般版', id: rid, at: at.remote[rid] });
           continue;
         }
-        plan.conflict.push(rid + '（這邊已刪除、一般版之後又改過' +
-          (verdict === 'pull' ? '而且比較晚' : '，判不出新舊') + '）');
+        if (verdict === 'pull') {
+          // 修改比較晚 → 修改贏 → 在這邊復活並接受那邊的內容。
+          // 復活是**可逆**的（要再刪一次很容易），而把一筆比刪除更新的編輯丟掉是不可逆的。
+          plan.undeleteLocal.push(rid);
+          plan.overwritten.push({ side: '快速版', id: rid, at: at.local[rid] });
+          continue;
+        }
+        plan.conflict.push(rid + '（這邊已刪除、一般版之後又改過，兩邊都缺時間戳、判不出新舊）');
         continue;
       }
       plan.createLocal.push(rid); continue;
@@ -415,6 +425,7 @@ async function main() {
   show('一般版→快速版（只有那邊改）', plan.pull);
   show('🗑 這邊刪了 → 一般版也刪（軟刪除，可還原）', plan.deleteRemote);
   show('🗑 一般版刪了 → 這邊也刪（軟刪除，可還原）', plan.deleteLocal);
+  show('♻️ 這邊刪了但一般版之後又改過（修改比較晚）→ 在這邊復活', plan.undeleteLocal);
   show('快速版→一般版（只有這邊改）', plan.push);
   show('⚠️ 衝突且判不出新舊（兩邊都不動，需人工看）', plan.conflict);
   if (plan.overwritten.length) {
@@ -577,7 +588,7 @@ async function main() {
   if (!apply) { console.log('\n[sync] 預演結束，未寫入。加 --apply 才會真的同步。'); return; }
 
   // ① 拉下來（含新增到本機）：改本機檔案
-  const pulled = plan.pull.concat(plan.createLocal);
+  const pulled = plan.pull.concat(plan.createLocal).concat(plan.undeleteLocal);
   if (pulled.length || doDeleteLocal.length) {
     const next = localRaw.slice();
     for (const id of pulled) {
@@ -612,6 +623,15 @@ async function main() {
         next[idx] = merged;
       }
     }
+    // 復活：內容已經在上面被換成一般版那一版了，這裡只要把墓碑旗標清掉
+    // （比照後端 adminRestoreDeleted 的形狀）。
+    for (const id of plan.undeleteLocal) {
+      const idx = next.findIndex((c) => c && c.id === id);
+      if (idx === -1) continue;
+      const revived = Object.assign({}, next[idx], { deleted: false });
+      delete revived.deletedAt; delete revived.deletedBy;
+      next[idx] = revived;
+    }
     // 接受一般版的刪除：比照後端 deptRosterDeleteClass 的形狀做**軟刪除**，
     // 內容整筆留著，從後台「已刪除項目」可以還原。刪掉就找不回來的做法不可以用在同步上。
     const delNow = new Date().toISOString();
@@ -627,7 +647,8 @@ async function main() {
     const tmp = p + '.tmp-' + process.pid;
     fs.writeFileSync(tmp, JSON.stringify(next, null, 2));
     fs.renameSync(tmp, p);
-    if (pulled.length) console.log('  已更新本機 ' + pulled.length + ' 班');
+    if (pulled.length) console.log('  已更新本機 ' + pulled.length + ' 班' +
+      (plan.undeleteLocal.length ? '（其中復活 ' + plan.undeleteLocal.length + ' 班：' + plan.undeleteLocal.join('、') + '）' : ''));
     if (doDeleteLocal.length) console.log('  已在本機刪除 ' + doDeleteLocal.length + ' 班（接受一般版的刪除）：' + doDeleteLocal.join('、'));
   }
 
@@ -744,6 +765,26 @@ async function main() {
   if (plan.conflict.length) process.exitCode = 2;
 }
 
+// 同一個問題一直沒解決時，要不要再喊一次。
+//
+// 原本的規則是「狀況沒變就不重複打擾」——那是對的（每 5 分鐘一封，一天 288 封等於沒有通知），
+// 但它也造成 2026-08-31 那次：連續失敗 109 輪、9 小時，只在開頭寄了一封，
+// 之後完全安靜。安靜與「已經解決」長得一模一樣。
+//
+// 折衷：第一次重喊在 1 小時後，之後每 6 小時一次。標題會標【持續 N 小時】，
+// 讓收件者一眼分得出「新問題」與「還沒有人處理的舊問題」。
+const REPEAT_FIRST_MS = 60 * 60 * 1000;
+const REPEAT_AFTER_MS = 6 * 60 * 60 * 1000;
+export function escalation(nowMs, sinceMs, notifiedAtMs, repeats) {
+  // 用 isFinite 而不是 falsy：Date.parse 失敗回 NaN 才叫「沒有時間」，0 是合法的時間點。
+  if (!Number.isFinite(sinceMs) || !Number.isFinite(notifiedAtMs)) return { repeat: false, hours: 0 };
+  const gap = (repeats || 0) === 0 ? REPEAT_FIRST_MS : REPEAT_AFTER_MS;
+  return {
+    repeat: (nowMs - notifiedAtMs) >= gap,
+    hours: Math.floor((nowMs - sinceMs) / 3600000),
+  };
+}
+
 // 拉取之中「看起來吃掉了本機較新版本」的那些。兩邊都有時間戳、而本機的更新才報。
 export function suspiciousPulls(plan, stamps) {
   const at = stamps || { local: {}, remote: {} };
@@ -774,12 +815,19 @@ async function notifyIfChanged({ dataDir, env, cwd, conflicts, pushFailed, overw
     p: pulled.slice().sort(), a: aborted,
     dr: deletedRemote.slice().sort(), dl: deletedLocal.slice().sort(), md: massDeleteBlocked,
   });
-  let last = '';
-  try { last = JSON.parse(fs.readFileSync(statePath, 'utf8')).signature || ''; } catch (e) { last = ''; }
+  let st = {};
+  try { st = JSON.parse(fs.readFileSync(statePath, 'utf8')) || {}; } catch (e) { st = {}; }
+  const last = st.signature || '';
   const clean = !conflicts.length && !pushFailed.length && !overwritten.length && !pulled.length && !aborted
     && !deletedRemote.length && !deletedLocal.length && !massDeleteBlocked;
-  if (signature === last) return;                       // 狀況沒變，不重複打擾
-  if (clean && !last) { return; }                        // 一直都正常，不需要報平安
+  const now = Date.now();
+  const same = signature === last;
+  const since = same && st.since ? st.since : new Date(now).toISOString();
+  const esc = same && !clean
+    ? escalation(now, Date.parse(since), Date.parse(st.notifiedAt || since), st.repeats || 0)
+    : { repeat: false, hours: 0 };
+  if (same && !esc.repeat) return;      // 狀況沒變、也還沒到重喊的時間
+  if (clean && !last) { return; }        // 一直都正常，不需要報平安
 
   const to = (env.SYNC_ALERT_TO || env.SMTP_USER || '').trim();
   if (!to) { console.log('[sync] 沒有設定通知收件者（SYNC_ALERT_TO／SMTP_USER），略過通知'); return; }
@@ -844,7 +892,7 @@ async function notifyIfChanged({ dataDir, env, cwd, conflicts, pushFailed, overw
       // 標題只列**真的有**的那幾類。寫成「衝突 0、推送失敗 6」看起來像系統在自言自語，
       // 而收件者只從標題判斷要不要點開。
       subject: clean ? '【導師名冊系統】同步問題已排除' :
-        '【導師名冊系統】名冊同步需要處理（' +
+        '【導師名冊系統】' + (esc.repeat ? '【持續 ' + esc.hours + ' 小時】' : '') + '名冊同步需要處理（' +
         [aborted ? '整輪中止' : '',
          massDeleteBlocked ? '擋下大量刪除' : '',
          conflicts.length ? '衝突 ' + conflicts.length : '',
@@ -855,9 +903,13 @@ async function notifyIfChanged({ dataDir, env, cwd, conflicts, pushFailed, overw
           .filter(Boolean).join('、') + '）',
       body: lines.filter(function (x) { return x !== ''; }).join('\n'),
     });
-    console.log('[sync] 已寄出通知給 ' + to);
+    console.log('[sync] 已寄出通知給 ' + to + (esc.repeat ? '（持續 ' + esc.hours + ' 小時，重喊）' : ''));
   } catch (e) { console.log('[sync] 通知寄送失敗（不影響同步結果）：' + e.message); }
-  fs.writeFileSync(statePath, JSON.stringify({ at: new Date().toISOString(), signature: signature }, null, 2), { mode: 0o600 });
+  fs.writeFileSync(statePath, JSON.stringify({
+    at: new Date().toISOString(), signature: signature,
+    since: since, notifiedAt: new Date(now).toISOString(),
+    repeats: esc.repeat ? (st.repeats || 0) + 1 : 0,
+  }, null, 2), { mode: 0o600 });
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
