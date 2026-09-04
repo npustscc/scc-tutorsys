@@ -3846,6 +3846,61 @@ function recordRejectAction_(params, ctx, userEmail) {
 // 避免偽造刪除時間/刪除者）；否則（未設或 false）→ 明確清空墓碑欄位，等同「upsert 收到
 // 同 id 且 deleted 未設/false 時允許覆寫回未刪除」的復原後門（不擴 UI，只保留 API 可用，
 // 見 Ticket B 設計說明）。純函式，不做 I/O，供各 adminUpsert*Action_ 共用。
+// ── 白名單刪掉一個人 → 順手收掉他在這一側的登入帳號 ─────────────────────────────
+//
+// 「停用一個人」原本要做四件事：兩層（白名單＝授權、登入帳號＝認證）乘上兩個後端。
+// 實際發生的是只做了其中一件：2026-08-19 有人在快速版刪掉 15 個系辦助理，白名單沒傳到
+// 一般版（那是另一個 bug），而**登入帳號兩邊都沒有動過**——56 個帳號 0 個停用，
+// 那 15 個人的四位數初始密碼帳號在兩邊都還活著，只靠全域登入閘門這一層擋著。
+//
+// **這不是新政策。** adminLocalAccounts 的 delete 註解寫的就是「換 email 時收掉舊信箱的
+// 帳號」，adminRenameDeptAssistant 的註解也寫著本機帳號要「另外一趟 delete 收拾」。
+// 這裡只是把那個「要記得」變成「自動」——而人不會記得，這就是證據。
+//
+// **整筆刪除而不是停用**：留下來的是四位數初始密碼的雜湊，那是負債；要復原時後台的
+// createOrReset 一鍵就能以分機當初始密碼重新發一組（而且會標記 mustChangePassword）。
+//
+// **只在他不再有任何名單身分時才收**：同時是系辦助理與校安的人，被拿掉一個身分不可以
+// 連登入都沒了。管理員類（BOOTSTRAP_ADMINS／config.users／staffLeads／staffAssistants）
+// 一律不碰——那些人的帳號被自動收掉就沒有人進得去後台把它加回來了。
+function stillHasListIdentity_(config, emailLower) {
+  const alive = function (rows) {
+    return (rows || []).some(function (s) {
+      return s && s.deleted !== true &&
+        String((s && s.email) || '').trim().toLowerCase() === emailLower;
+    });
+  };
+  if (alive((config || {}).deptAssistants)) return true;
+  if (alive((config || {}).safetyOfficers)) return true;
+  if (alive((config || {}).staffLeads)) return true;
+  if (alive((config || {}).staffAssistants)) return true;
+  // users 是物件（鍵＝email），管理員／主任都在這裡
+  const u = config && config.users && (config.users[emailLower] ||
+    Object.keys(config.users).filter(function (k) { return String(k).trim().toLowerCase() === emailLower; })
+      .map(function (k) { return config.users[k]; })[0]);
+  if (u && u.disabled !== true && u.deleted !== true) return true;
+  if (typeof BOOTSTRAP_ADMINS !== 'undefined' &&
+      BOOTSTRAP_ADMINS.some(function (e) { return String(e).trim().toLowerCase() === emailLower; })) return true;
+  return false;
+}
+
+// 回傳有沒有真的收掉（呼叫端要寫稽核）。**這一支不自己開鎖**——呼叫端已經在 withLock_ 裡，
+// 而且帳號檔與 config.json 的這兩筆更動必須在同一段鎖裡，否則會出現「白名單刪了、
+// 帳號還在」的中間狀態，而那正是這支函式要消滅的東西。
+function cleanupLocalAccountIfOrphan_(config, email, ctx) {
+  const lower = String(email || '').trim().toLowerCase();
+  if (!lower) return false;
+  if (stillHasListIdentity_(config, lower)) return false;
+  const accounts = readJsonSafe_('localAccounts.json', ctx, {});
+  const key = Object.keys(accounts).filter(function (k) {
+    return String(k).trim().toLowerCase() === lower;
+  })[0];
+  if (!key) return false;
+  delete accounts[key];
+  writeJsonPath_('localAccounts.json', accounts, ctx);
+  return true;
+}
+
 function applyUpsertDeleteFields_(existing, entry, userEmail, now) {
   const merged = Object.assign({}, existing, entry);
   // 最後編輯時間（2026-08-19 加）：名單也要有戳，同步才判得出「兩邊都改過時該留誰」。
@@ -4182,11 +4237,31 @@ function upsertDeptAssistantCore_(params, ctx, userEmail) {
       next = Object.assign({}, entry, { deptIds: chk.deptIds, ext: String(entry.ext || '').trim().slice(0, 20) });
     }
     config.deptAssistants = config.deptAssistants || [];
+    // **不要讓同步復活墓碑。** applyUpsertDeleteFields_ 對「沒帶 deleted」的輸入會強制寫
+    // deleted:false 並砍掉墓碑欄位——那個後門是給人類 admin 在後台復原誤刪用的，
+    // 自動同步走進去就變成每 5 分鐘把對面的刪除復活一次。2026-09-04 抓到現行犯：
+    // 一筆改名後應該是墓碑的列，被 importer 在凌晨改成 deleted:false，
+    // 於是舊信箱與新信箱同時有效（而 planDeptAssistantRename_ 的註解自己寫著
+    // 「漏掉的那列就是還能登入的權限」）。**復原一律走後台，不從同步這條路進來。**
+    //
+    // 比對刻意獨立用小寫，不跟下面的 findIndex 共用：findIndex 是大小寫敏感的，
+    // 墓碑的大小寫不同時它找不到 → 會新增一列活的，等於用另一種方式復活。
+    if (params.noResurrect === true && !isDelete) {
+      const lower_ = String(entry.email).trim().toLowerCase();
+      const tomb_ = (config.deptAssistants || []).filter(function (s) {
+        return s && s.deleted === true && String(s.email || '').trim().toLowerCase() === lower_;
+      })[0];
+      if (tomb_) throw new Error('這一筆在這邊已經刪除，同步不會把它復活（要復原請在後台操作）');
+    }
     const idx = config.deptAssistants.findIndex(function (s) { return s && s.email === entry.email; });
     const merged = applyUpsertDeleteFields_(idx === -1 ? {} : config.deptAssistants[idx], next, userEmail, now);
     if (idx === -1) config.deptAssistants.push(merged); else config.deptAssistants[idx] = merged;
     writeJsonPath_('config.json', config, ctx);
     appendAuditLog_(ctx, { action: isDelete ? 'adminDeleteDeptAssistant' : 'adminUpsertDeptAssistant', by: userEmail, targetId: entry.email, at: now });
+    // 授權沒了，認證也要跟著沒（見 cleanupLocalAccountIfOrphan_ 的說明）。
+    if (isDelete && cleanupLocalAccountIfOrphan_(config, entry.email, ctx)) {
+      appendAuditLog_(ctx, { action: 'adminDeleteLocalAccount', by: userEmail, targetId: entry.email, at: now });
+    }
     return { deptAssistants: config.deptAssistants };
   });
 }
@@ -4323,8 +4398,9 @@ function syncPutConfigListsAction_(params, ctx, userEmail) {
       try {
         // 走 core 而不是 admin action：那兩支開頭會再 requireAdmin_ 一次，而同步帳號不是 admin
         // （授權已經在 requireSyncService_ 做過，而且切得更窄——只准寫這兩份名單）。
-        if (k === 'deptAssistants') upsertDeptAssistantCore_({ deptAssistant: row }, ctx, userEmail);
-        else upsertSafetyOfficerCore_({ safetyOfficer: row }, ctx, userEmail);
+        // noResurrect：同步不可以把這邊的墓碑改回未刪除（見兩支 core 裡那段守門）。
+        if (k === 'deptAssistants') upsertDeptAssistantCore_({ deptAssistant: row, noResurrect: true }, ctx, userEmail);
+        else upsertSafetyOfficerCore_({ safetyOfficer: row, noResurrect: true }, ctx, userEmail);
         ok++;
       } catch (e) { result.rejected.push(k + '/' + row.email + '：' + e.message); }
     });
@@ -4697,6 +4773,22 @@ function upsertSafetyOfficerCore_(params, ctx, userEmail) {
       disabled: entry.disabled === true,
     };
     config.safetyOfficers = config.safetyOfficers || [];
+    // **不要讓同步復活墓碑。** applyUpsertDeleteFields_ 對「沒帶 deleted」的輸入會強制寫
+    // deleted:false 並砍掉墓碑欄位——那個後門是給人類 admin 在後台復原誤刪用的，
+    // 自動同步走進去就變成每 5 分鐘把對面的刪除復活一次。2026-09-04 抓到現行犯：
+    // 一筆改名後應該是墓碑的列，被 importer 在凌晨改成 deleted:false，
+    // 於是舊信箱與新信箱同時有效（而 planDeptAssistantRename_ 的註解自己寫著
+    // 「漏掉的那列就是還能登入的權限」）。**復原一律走後台，不從同步這條路進來。**
+    //
+    // 比對刻意獨立用小寫，不跟下面的 findIndex 共用：findIndex 是大小寫敏感的，
+    // 墓碑的大小寫不同時它找不到 → 會新增一列活的，等於用另一種方式復活。
+    if (params.noResurrect === true && !isDelete) {
+      const lower_ = email;
+      const tomb_ = (config.safetyOfficers || []).filter(function (s) {
+        return s && s.deleted === true && String(s.email || '').trim().toLowerCase() === lower_;
+      })[0];
+      if (tomb_) throw new Error('這一筆在這邊已經刪除，同步不會把它復活（要復原請在後台操作）');
+    }
     const idx = config.safetyOfficers.findIndex(function (s) {
       return s && String(s.email || '').trim().toLowerCase() === email;
     });
@@ -4707,6 +4799,10 @@ function upsertSafetyOfficerCore_(params, ctx, userEmail) {
       action: isDelete ? 'adminDeleteSafetyOfficer' : 'adminUpsertSafetyOfficer',
       by: userEmail, targetId: email, at: now,
     });
+    // 授權沒了，認證也要跟著沒（見 cleanupLocalAccountIfOrphan_ 的說明）。
+    if (isDelete && cleanupLocalAccountIfOrphan_(config, email, ctx)) {
+      appendAuditLog_(ctx, { action: 'adminDeleteLocalAccount', by: userEmail, targetId: email, at: now });
+    }
     return { safetyOfficers: config.safetyOfficers };
   });
 }

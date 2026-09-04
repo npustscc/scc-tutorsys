@@ -47,3 +47,121 @@ test('🔒 可寫清單只有兩份，users／staffLeads／staffAssistants 不�
       forbidden + ' 不可寫——它等於可以把自己變成管理員');
   }
 });
+
+// ── 同步不可以復活墓碑（2026-09-04 事故）──────────────────────────────────
+// applyUpsertDeleteFields_ 對「沒帶 deleted 欄位」的輸入會強制寫 deleted:false 並砍掉
+// 墓碑欄位。那個後門是給人類 admin 在後台復原誤刪用的，但自動同步走的是同一條路，
+// 於是每 5 分鐘把對面的刪除復活一次。實際抓到：一筆改名後應該是墓碑的列被 importer
+// 在凌晨改成 deleted:false，舊信箱與新信箱同時是有效的系辦助理授權。
+function makeUpsertSandbox(deptAssistants, extraConfig, accounts) {
+  const store = {
+    'config.json': Object.assign({ deptAssistants: deptAssistants }, extraConfig || {}),
+    'localAccounts.json': accounts || {},
+  };
+  const S = load(['upsertDeptAssistantCore_', 'applyUpsertDeleteFields_',
+    'cleanupLocalAccountIfOrphan_', 'stillHasListIdentity_'], {
+    BOOTSTRAP_ADMINS: ['boot@x.com'],
+    withLock_: function (fn) { return fn(); },
+    readJsonSafe_: function (p, ctx, dflt) { return store[p] !== undefined ? store[p] : dflt; },
+    writeJsonPath_: function (p, v) { store[p] = v; },
+    appendAuditLog_: function () {},
+    normalizeDeptAssistantDeptIds_: function (ids) { return { ok: true, deptIds: ids || [] }; },
+  });
+  S.__store = store;
+  return S;
+}
+const TOMB = { email: 'a@x.com', name: '甲', deptIds: ['農園系'], deleted: true,
+  deletedAt: '2026-08-19T10:00:00Z', deletedBy: 'boss@x.com', renamedTo: 'b@x.com' };
+
+test('🔒 同步送來一筆活的、而這邊已經是墓碑 → 拒絕，不復活', () => {
+  const S = makeUpsertSandbox([TOMB]);
+  assert.throws(() => S.upsertDeptAssistantCore_(
+    { deptAssistant: { email: 'a@x.com', name: '甲', deptIds: ['農園系'] }, noResurrect: true },
+    {}, 'importer@heartnpust.tw'), /已經刪除/);
+  assert.equal(S.__store['config.json'].deptAssistants[0].deleted, true, '墓碑要原封不動');
+});
+
+test('🔒 墓碑的大小寫跟送來的不一樣 → 照樣拒絕（findIndex 是大小寫敏感的，那是另一種復活）', () => {
+  const S = makeUpsertSandbox([Object.assign({}, TOMB, { email: 'A@X.com' })]);
+  assert.throws(() => S.upsertDeptAssistantCore_(
+    { deptAssistant: { email: 'a@x.com', name: '甲', deptIds: ['農園系'] }, noResurrect: true },
+    {}, 'importer@heartnpust.tw'), /已經刪除/);
+  assert.equal(S.__store['config.json'].deptAssistants.length, 1, '不可以多長出一列活的');
+});
+
+test('🔒 同步送來的是刪除（deleted:true）→ 照樣要放行，刪除本來就該傳得過來', () => {
+  const S = makeUpsertSandbox([{ email: 'a@x.com', name: '甲', deptIds: ['農園系'] }]);
+  assert.doesNotThrow(() => S.upsertDeptAssistantCore_(
+    { deptAssistant: { email: 'a@x.com', deleted: true }, noResurrect: true },
+    {}, 'importer@heartnpust.tw'));
+  assert.equal(S.__store['config.json'].deptAssistants[0].deleted, true);
+});
+
+test('人類 admin 在後台復原誤刪 → 後門保留（沒有 noResurrect 就照舊）', () => {
+  const S = makeUpsertSandbox([TOMB]);
+  assert.doesNotThrow(() => S.upsertDeptAssistantCore_(
+    { deptAssistant: { email: 'a@x.com', name: '甲', deptIds: ['農園系'] } },
+    {}, 'boss@x.com'));
+  assert.equal(S.__store['config.json'].deptAssistants[0].deleted, false, '後台復原要真的復原得了');
+});
+
+test('同步送來一筆這邊沒有的 → 正常新增，守門不擋', () => {
+  const S = makeUpsertSandbox([]);
+  assert.doesNotThrow(() => S.upsertDeptAssistantCore_(
+    { deptAssistant: { email: 'new@x.com', name: '乙', deptIds: ['農園系'] }, noResurrect: true },
+    {}, 'importer@heartnpust.tw'));
+  assert.equal(S.__store['config.json'].deptAssistants.length, 1);
+});
+
+// ── 白名單刪掉一個人 → 這一側的登入帳號也要收掉 ───────────────────────────────
+// 「停用一個人」原本要做四件事（兩層 × 兩個後端），而實際發生的是只做了一件：
+// 15 個系辦助理的白名單被刪，登入帳號兩邊都沒動——56 個帳號 0 個停用。
+const PW = { name: '甲', hash: 'x', disabled: false };
+
+test('🔒 刪掉系辦助理 → 他的登入帳號整筆收掉（留著的是四位數初始密碼的雜湊）', () => {
+  const S = makeUpsertSandbox([{ email: 'a@x.com', name: '甲', deptIds: ['農園系'] }],
+    {}, { 'a@x.com': PW, 'other@x.com': PW });
+  S.upsertDeptAssistantCore_({ deptAssistant: { email: 'a@x.com', deleted: true } }, {}, 'boss@x.com');
+  assert.deepEqual(Object.keys(S.__store['localAccounts.json']), ['other@x.com']);
+});
+
+test('🔒 他同時是校安人員 → 帳號要留著（拿掉一個身分不可以連登入都沒了）', () => {
+  const S = makeUpsertSandbox([{ email: 'a@x.com', name: '甲', deptIds: ['農園系'] }],
+    { safetyOfficers: [{ email: 'a@x.com', name: '甲' }] }, { 'a@x.com': PW });
+  S.upsertDeptAssistantCore_({ deptAssistant: { email: 'a@x.com', deleted: true } }, {}, 'boss@x.com');
+  assert.ok(S.__store['localAccounts.json']['a@x.com'], '帳號不可以被收掉');
+});
+
+test('🔒 管理員類一律不碰（收掉就沒有人進得去後台加回來了）', () => {
+  for (const extra of [
+    { users: { 'a@x.com': { role: 'admin' } } },
+    { staffLeads: [{ email: 'a@x.com' }] },
+    { staffAssistants: [{ email: 'a@x.com' }] },
+  ]) {
+    const S = makeUpsertSandbox([{ email: 'a@x.com', name: '甲', deptIds: ['農園系'] }],
+      extra, { 'a@x.com': PW });
+    S.upsertDeptAssistantCore_({ deptAssistant: { email: 'a@x.com', deleted: true } }, {}, 'boss@x.com');
+    assert.ok(S.__store['localAccounts.json']['a@x.com'], '帳號不可以被收掉：' + JSON.stringify(extra));
+  }
+});
+
+test('🔒 BOOTSTRAP_ADMINS 硬編碼的那兩個帳號永遠不收', () => {
+  const S = makeUpsertSandbox([{ email: 'boot@x.com', name: '甲', deptIds: ['農園系'] }],
+    {}, { 'boot@x.com': PW });
+  S.upsertDeptAssistantCore_({ deptAssistant: { email: 'boot@x.com', deleted: true } }, {}, 'boss@x.com');
+  assert.ok(S.__store['localAccounts.json']['boot@x.com']);
+});
+
+test('帳號檔的鍵大小寫跟白名單不同 → 照樣收得掉', () => {
+  const S = makeUpsertSandbox([{ email: 'A@X.com', name: '甲', deptIds: ['農園系'] }],
+    {}, { 'a@x.com': PW });
+  S.upsertDeptAssistantCore_({ deptAssistant: { email: 'A@X.com', deleted: true } }, {}, 'boss@x.com');
+  assert.deepEqual(Object.keys(S.__store['localAccounts.json']), []);
+});
+
+test('一般的編輯（不是刪除）→ 帳號一個字都不動', () => {
+  const S = makeUpsertSandbox([{ email: 'a@x.com', name: '甲', deptIds: ['農園系'] }],
+    {}, { 'a@x.com': PW });
+  S.upsertDeptAssistantCore_({ deptAssistant: { email: 'a@x.com', name: '甲乙', deptIds: ['農園系'] } }, {}, 'boss@x.com');
+  assert.ok(S.__store['localAccounts.json']['a@x.com']);
+});
