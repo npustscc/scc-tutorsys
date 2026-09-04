@@ -6,7 +6,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert');
-const { planSync, projectClass, planListSync, remoteSanity, suspiciousPulls, deletionCap, resolveByTimestamp, confirmRemoteDeletes, escalation } = require('node:module')
+const { planSync, projectClass, planListSync, remoteSanity, suspiciousPulls, deletionCap, resolveByTimestamp, confirmRemoteDeletes, escalation, shouldNotifyAbort, ABORT_QUIET_ROUNDS, loginLooksHiccup } = require('node:module')
   .createRequire(__filename)('../server/scripts/sync-with-gas.mjs');
 
 const C = (name, ext) => ({ name: name, displayName: name, deptId: 'D', systemId: null,
@@ -489,4 +489,63 @@ test('🔒 問題持續 1 小時後要重喊一次，之後每 6 小時', () => 
 
 test('沒有起始時間就不重喊（避免舊格式的狀態檔造成連環信）', () => {
   assert.equal(escalation(Date.now(), NaN, NaN, 0).repeat, false);
+});
+
+// ── 中止的抑制窗 ─────────────────────────────────────────────────────────
+// 2026-09-03 一夜：30 次「一般版回報 0 班」全部是 GAS 打嗝，27 次只持續一輪、最長 3 輪，
+// 卻寄出 41 封信（每次一封「需要處理」加一封「已排除」）。門檻必須大於實測到的最長打嗝。
+test('🔒 中止只有一輪不通知（打嗝下一輪就自己接上）', () => {
+  assert.equal(shouldNotifyAbort(1), false);
+});
+
+test('🔒 中止連續到門檻才通知，之後每輪都算數', () => {
+  assert.equal(shouldNotifyAbort(ABORT_QUIET_ROUNDS - 1), false);
+  assert.equal(shouldNotifyAbort(ABORT_QUIET_ROUNDS), true);
+  assert.equal(shouldNotifyAbort(ABORT_QUIET_ROUNDS + 10), true);
+});
+
+test('🔒 門檻要撐得過實測最長的一次打嗝（2026-09-03 是連續 3 輪）', () => {
+  assert.ok(ABORT_QUIET_ROUNDS > 3,
+    '門檻不大於 3 的話，那一夜照樣會寄信——抑制窗等於白做');
+});
+
+test('沒有前一次紀錄（第一次中止）也不通知', () => {
+  assert.equal(shouldNotifyAbort(undefined), false);
+  assert.equal(shouldNotifyAbort(0), false);
+});
+
+// ── 打嗝 vs 明確的拒絕 ───────────────────────────────────────────────────
+// GAS 的 jsonResp_ 把業務層的拒絕也包成 {success:true, data:…}，所以 call() 不會為了
+// 「帳號或密碼錯誤」丟例外。看不出差別就會拿同一組錯的密碼連撞三次，而 GAS 端
+// bumpLoginFail_ 的額度是 60 秒 5 次——一輪吃掉 3 次，兩輪就把同步帳號自己鎖死。
+test('🔒 一般版明確說了為什麼拒絕 → 不重試（重試只會把登入失敗額度撞光）', () => {
+  assert.equal(loginLooksHiccup({ error: '帳號或密碼錯誤' }), false);
+  assert.equal(loginLooksHiccup({ error: 'Unauthorized rootFolderId' }), false);
+});
+
+test('POST 被當成 GET（回 doGet 的健康檢查）→ 這才是打嗝，要重試', () => {
+  assert.equal(loginLooksHiccup({ ok: true, service: 'SCC Tutor System Drive Proxy (PROD)', via: 'doGet', hasPayload: false }), true);
+  assert.equal(loginLooksHiccup({}), true);
+  assert.equal(loginLooksHiccup(null), true);
+});
+
+test('登入成功就不用重試', () => {
+  assert.equal(loginLooksHiccup({ sessionToken: 'T' }), false);
+});
+
+// ── 中止的種類要穩定，理由才可以帶變動的數字 ──────────────────────────────
+// 沒有這一條，一般版每輪讀到不同的殘缺班數就是每輪一封新信，而且每封都把「持續多久」
+// 的起算點洗掉，於是永遠升不到【持續 N 小時】——比原本更吵而且更看不出嚴重性。
+test('🔒 班數縮水：理由帶著變動的班數，但種類要一樣（簽章用種類）', () => {
+  const a = remoteSanity(12, 400, {});
+  const b = remoteSanity(9, 400, {});
+  assert.equal(a.ok, false);
+  assert.equal(b.ok, false);
+  assert.notEqual(a.reason, b.reason, '理由本來就該講出實際班數');
+  assert.equal(a.kind, b.kind, '種類必須一樣，否則通知去重會被繞過');
+  assert.ok(a.kind, '一定要有 kind，沒有的話會退回用 reason 當簽章');
+});
+
+test('🔒 0 班與班數縮水是不同的種類（診斷不一樣，不可以合併去重）', () => {
+  assert.notEqual(remoteSanity(0, 400, {}).kind, remoteSanity(12, 400, {}).kind);
 });

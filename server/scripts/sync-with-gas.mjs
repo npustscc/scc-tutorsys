@@ -100,17 +100,34 @@ export function remoteSanity(remoteCount, baselineCount, opts) {
   const o = opts || {};
   const minRatio = o.minRatio || 0.8;
   if (!(remoteCount > 0)) {
-    return { ok: false, reason: '一般版回報 0 班（多半是它自己讀取失敗）' };
+    return { ok: false, kind: 'zero', reason: '一般版回報 0 班（多半是它自己讀取失敗）' };
   }
   if (!o.allowShrink && baselineCount > 0 && remoteCount < Math.floor(baselineCount * minRatio)) {
     return {
       ok: false,
+      // kind 是**穩定的**中止種類，reason 裡有會變動的班數。通知去重要用 kind：
+      // 用 reason 的話，一般版每輪讀到不同的殘缺數量（12、9、15…）就是每輪一封新信，
+      // 而且每封都把「持續多久」的起算點洗掉，於是永遠升不到【持續 N 小時】。
+      kind: 'shrink',
       reason: '一般版只回報 ' + remoteCount + ' 班，同步基準有 ' + baselineCount +
         ' 班（少了超過 ' + Math.round((1 - minRatio) * 100) + '%，多半是它只讀到一部分）' +
         '。確定那邊真的刪了那麼多班，才用 --allow-shrink 放行',
     };
   }
   return { ok: true };
+}
+
+// 一般版的回應「是打嗝、還是它真的在拒絕你」。**只有打嗝才可以重試。**
+//
+// GAS 的 jsonResp_ 把每個結果都包成 {success:true, data:…}，業務層的拒絕也是——
+// 所以 call() 永遠不會為了「帳號或密碼錯誤」而丟例外，這裡看不出差別就會拿同一組
+// 錯的密碼連撞三次，而 GAS 端 bumpLoginFail_ 的額度是 60 秒 5 次：一輪就吃掉 3 次，
+// 兩輪就把同步帳號自己鎖死。POST 被當成 GET 時回的是 doGet 的健康檢查，沒有 error 欄位。
+export function loginLooksHiccup(data) {
+  const d = data || {};
+  if (d.sessionToken) return false;       // 成功
+  if (d.error) return false;              // 它明確拒絕了——重試只會重複被拒絕
+  return true;                            // 沒 token 也沒說為什麼＝回錯東西了
 }
 
 // 配對兩邊的班級（純函式）。**先用 id 配，配不到的再用「系所＋班名」配**。
@@ -366,15 +383,78 @@ async function main() {
     if (j.success === false) throw new Error(j.error || 'GAS 回應失敗');
     return j.data || {};
   };
-  const login = await call({
-    action: 'localLogin', rootFolderId: env.GAS_ROOT_FOLDER_ID,
-    email: env.GAS_ADMIN_EMAIL, password: env.GAS_ADMIN_PASSWORD,
-  });
-  if (!login.sessionToken) throw new Error('登入 GAS 失敗：' + JSON.stringify(login).slice(0, 160));
+
+  // GAS 打嗝的第二種形狀：**回得出合法 JSON、success 也不是 false，但內容是空的、
+  // 或根本不是這趟要的東西**（POST 被當成 GET 處理時會回 doGet 的健康檢查）。
+  // 上面的 call() 只重試「傳輸層沒談成」，這一種會直接穿過去——於是登入拿不到
+  // token 就整支收工、deptRosterGet 回 0 班就被 remoteSanity 判成「需要人處理」，
+  // 而兩者都只是下一輪會自己好的打嗝。
+  //
+  // 2026-09-03 一夜的實測：非 JSON 重試 18 次全部第一次就接上，高到值得對這一種
+  // 也重試。**不放寬任何守門**——重試完還是不對就把原樣的回應交給 remoteSanity，
+  // 只是在「決定中止」之前多問 GAS 兩次。
+  const callSane = async (payload, looksBad, what) => {
+    for (let attempt = 1; ; attempt++) {
+      const data = await call(payload);
+      if (!looksBad(data)) return data;
+      if (attempt >= 3) return data;      // 讓原本的守門去判，不在這裡改變結果
+      console.log('[sync] ' + what + '，' + (attempt * 4) + ' 秒後重試（第 ' + attempt + ' 次）');
+      await new Promise((r) => setTimeout(r, attempt * 4000));
+    }
+  };
+
+  // 中止的統一出口。**每一種「這一輪做不下去」都要從這裡走**——原本登入失敗是直接
+  // throw、整支 exit 1，於是它既不算一輪中止、也不會歸零、更不會通知：一般版持續
+  // 登不進去時，同步整天沒動而沒有任何一封信。那正是 2026-08-31 連續 109 輪安靜
+  // 9 小時的形狀，只是從另一條路走過去。
+  //
+  // kind 是穩定的種類字串，只有它進通知去重的簽章；reason 給人看，可以帶變動的內容。
+  const abortRound = async (reason, kind) => {
+    console.log('[sync] ⛔ ' + reason + '。這一輪完全不動作（本機、一般版、同步基準都不寫）。');
+    if (apply) {                          // 預演的定義就是「一個字都不寫」
+      const streak = (readAlertState(dataDir).abortStreak || 0) + 1;
+      writeAlertState(dataDir, { abortStreak: streak });
+      if (shouldNotifyAbort(streak)) {
+        await notifyIfChanged({
+          dataDir, env, cwd, conflicts: [], pushFailed: [], overwritten: [], pulled: [],
+          aborted: reason, abortKey: kind, abortedRounds: streak,
+        });
+      } else {
+        console.log('[sync] 連續中止 ' + streak + '／' + ABORT_QUIET_ROUNDS +
+          ' 輪，先不通知（多半是一般版打嗝，下一輪會自己接上）。');
+      }
+    }
+    process.exitCode = 3;
+  };
+
+  let login = {};
+  try {
+    login = await callSane(
+      { action: 'localLogin', rootFolderId: env.GAS_ROOT_FOLDER_ID,
+        email: env.GAS_ADMIN_EMAIL, password: env.GAS_ADMIN_PASSWORD },
+      loginLooksHiccup, '一般版沒有回登入 token（多半是 POST 被當成 GET）');
+  } catch (e) {
+    return await abortRound('連不上一般版：' + e.message, 'login-unreachable');
+  }
+  if (!login.sessionToken) {
+    return await abortRound('一般版登入失敗：' + JSON.stringify(login).slice(0, 160), 'login-rejected');
+  }
   const token = login.sessionToken;
   console.log('[sync] 已以 ' + env.GAS_ADMIN_EMAIL + ' 登入一般版');
 
-  const remote = await call({ action: 'deptRosterGet', rootFolderId: env.GAS_ROOT_FOLDER_ID, sessionToken: token });
+  let remote = {};
+  try {
+    remote = await callSane(
+      { action: 'deptRosterGet', rootFolderId: env.GAS_ROOT_FOLDER_ID, sessionToken: token },
+      (d) => !d.error && !((d.classes || []).length), '一般版回報 0 班');
+  } catch (e) {
+    return await abortRound('讀不到一般版的名冊：' + e.message, 'roster-unreachable');
+  }
+  // 明講的拒絕（例如同步帳號被移出系所）不要被算成「回報 0 班」——診斷寫錯的話，
+  // 看信的人會去查一般版的 Drive 讀取，而真正要改的是那個帳號的授權。
+  if (remote.error) {
+    return await abortRound('一般版拒絕了名冊讀取：' + remote.error, 'roster-rejected');
+  }
   const localRaw = JSON.parse(fs.readFileSync(path.join(storeDir, 'classes.json'), 'utf8'));
 
   const localById = {}, remoteById = {}, localFull = {};
@@ -393,18 +473,10 @@ async function main() {
   // 合理性守門：一般版的回覆不可信時，整輪中止——**不改本機、不推遠端、也不動基準**。
   const sanity = remoteSanity(Object.keys(remoteById).length, Object.keys(baseline).length,
     { allowShrink: process.argv.includes('--allow-shrink') });
-  if (!sanity.ok) {
-    console.log('[sync] ⛔ ' + sanity.reason + '。這一輪完全不動作（本機、一般版、同步基準都不寫）。');
-    // 預演不寄信、也不寫警示狀態檔——預演的定義就是「一個字都不寫」。
-    if (apply) {
-      await notifyIfChanged({
-        dataDir, env, cwd, conflicts: [], pushFailed: [], overwritten: [], pulled: [],
-        aborted: sanity.reason,
-      });
-    }
-    process.exitCode = 3;
-    return;
-  }
+  if (!sanity.ok) return await abortRound(sanity.reason, sanity.kind);
+  // 這一輪讀得到，抑制窗歸零。不歸零的話幾天下來零星的打嗝會累加到門檻，
+  // 於是在一切正常的時候寄出一封「整輪中止」。
+  if (apply) writeAlertState(dataDir, { abortStreak: 0 });
 
   // 衝突的裁判材料：兩邊各自的最後編輯時間（不進內容比較，只在衝突時用）。
   const stamps = { local: {}, remote: {} };
@@ -795,28 +867,57 @@ export function suspiciousPulls(plan, stamps) {
   });
 }
 
+// 「整輪中止」不是需要人處理的狀況，是「等一下再試」。
+//
+// 2026-09-03 一夜的實測：30 次中止有 27 次只持續一輪，最長 3 輪，沒有一次撐過 20 分鐘，
+// 而每一次都寄了一封「需要處理」加一封「已排除」——一夜 41 封。收信的人下一步就是把
+// 整條規則丟進垃圾桶，那等於連真的出事時也沒有通知（跟 2026-08-31 那次安靜 9 小時
+// 是同一個下場，只是從另一頭走過去）。
+//
+// 所以中止要**連續幾輪**才算數。真的掛掉時晚 15–20 分鐘知道，對一個「下一輪會自己
+// 接上」的同步完全可接受；而打嗝就此完全安靜。門檻要大於實測到的最長打嗝（3 輪）。
+export const ABORT_QUIET_ROUNDS = 4;
+export function shouldNotifyAbort(streak) { return (streak || 0) >= ABORT_QUIET_ROUNDS; }
+
+function alertStatePath(dataDir) { return path.join(dataDir, 'sync-alert-state.json'); }
+function readAlertState(dataDir) {
+  try { return JSON.parse(fs.readFileSync(alertStatePath(dataDir), 'utf8')) || {}; } catch (e) { return {}; }
+}
+// **合併寫入**：連續中止次數與通知去重狀態住在同一個檔，整檔覆寫會把對方的欄位洗掉
+// （中止計數被洗掉＝抑制窗每輪重新開始＝等於沒有抑制）。
+function writeAlertState(dataDir, patch) {
+  // 這是通知用的簿記，**不可以變成同步本身的硬相依**：它現在在每一輪的開頭就寫一次，
+  // 寫不進去（磁碟滿、權限被 sudo 手跑弄髒）而丟例外的話，會變成「因為記不了帳所以
+  // 不同步」，本末倒置。記不了帳就照常做事，只在 journal 講一聲。
+  try {
+    const next = Object.assign(readAlertState(dataDir), patch);
+    const tmp = alertStatePath(dataDir) + '.tmp-' + process.pid;
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, alertStatePath(dataDir));
+  } catch (e) { console.log('[sync] 警示狀態檔寫不進去（不影響同步）：' + e.message); }
+}
+
 // 衝突／推送失敗要寄信通知——不然它只留在 journal，而沒有人會主動去看 journal。
 //
 // **只在「這一批問題跟上次通知的不一樣」時才寄**。每 5 分鐘一輪，同一筆衝突若每輪都寄，
 // 一天就是 288 封，收信的人三天後就會把它整條規則丟進垃圾桶——那等於沒有通知。
 // 問題全部排除時另外寄一封「已排除」，讓人知道可以不用再管了（只寄一次）。
 async function notifyIfChanged({ dataDir, env, cwd, conflicts, pushFailed, overwritten, pulled, aborted,
-                                 deletedRemote, deletedLocal, massDeleteBlocked }) {
+                                 abortKey, abortedRounds, deletedRemote, deletedLocal, massDeleteBlocked }) {
   overwritten = overwritten || [];
   pulled = pulled || [];
   aborted = aborted || '';
   deletedRemote = deletedRemote || [];
   deletedLocal = deletedLocal || [];
   massDeleteBlocked = massDeleteBlocked || 0;
-  const statePath = path.join(dataDir, 'sync-alert-state.json');
   const signature = JSON.stringify({
     c: conflicts.slice().sort(), f: pushFailed.slice().sort(),
     o: overwritten.map(function (x) { return x.id + '@' + (x.at || ''); }).sort(),
-    p: pulled.slice().sort(), a: aborted,
+    // 中止用**穩定的種類**進簽章，不是會變動的理由字串（見 remoteSanity 的 kind）。
+    p: pulled.slice().sort(), a: aborted ? (abortKey || aborted) : '',
     dr: deletedRemote.slice().sort(), dl: deletedLocal.slice().sort(), md: massDeleteBlocked,
   });
-  let st = {};
-  try { st = JSON.parse(fs.readFileSync(statePath, 'utf8')) || {}; } catch (e) { st = {}; }
+  const st = readAlertState(dataDir);
   const last = st.signature || '';
   const clean = !conflicts.length && !pushFailed.length && !overwritten.length && !pulled.length && !aborted
     && !deletedRemote.length && !deletedLocal.length && !massDeleteBlocked;
@@ -848,7 +949,8 @@ async function notifyIfChanged({ dataDir, env, cwd, conflicts, pushFailed, overw
     : [
         '一般版與快速版的名冊同步遇到需要人處理的狀況：', '',
         aborted
-          ? '【整輪中止】' + aborted + '。\n\n' +
+          ? '【整輪中止】' + aborted +
+            (abortedRounds ? '，已經連續 ' + abortedRounds + ' 輪同步都中止' : '') + '。\n\n' +
             '為了不拿一份可能殘缺的資料去改動任何一邊，這一輪**完全沒有寫入**（本機、一般版、同步基準都沒動）。' +
             '一般版恢復正常後下一輪會自己接上；若持續出現，請看 journalctl -u scc-tutor-sync。'
           : '',
@@ -905,11 +1007,11 @@ async function notifyIfChanged({ dataDir, env, cwd, conflicts, pushFailed, overw
     });
     console.log('[sync] 已寄出通知給 ' + to + (esc.repeat ? '（持續 ' + esc.hours + ' 小時，重喊）' : ''));
   } catch (e) { console.log('[sync] 通知寄送失敗（不影響同步結果）：' + e.message); }
-  fs.writeFileSync(statePath, JSON.stringify({
+  writeAlertState(dataDir, {
     at: new Date().toISOString(), signature: signature,
     since: since, notifiedAt: new Date(now).toISOString(),
     repeats: esc.repeat ? (st.repeats || 0) + 1 : 0,
-  }, null, 2), { mode: 0o600 });
+  });
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
