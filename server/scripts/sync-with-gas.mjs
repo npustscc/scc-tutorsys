@@ -204,8 +204,42 @@ export function rowContent(row) {
     .forEach((k) => { out[k] = row[k]; });
   return JSON.stringify(out);
 }
+// 名單列的「最後發生的事」是什麼時候。**已刪除的列要用 deletedAt**——用 updatedAt 會拿
+// 「刪除前最後一次編輯」去跟對面比，於是刪除永遠顯得比對面舊，就永遠推不過去。
+// 班級那條路 2026-08-19 就修好了這件事，名單一直沒跟上，代價是 2026-09-04 的 15 筆
+// 系辦助理刪除卡了 16 天（而且每 5 分鐘只在 journal 喊一次，沒有任何人會知道）。
+export function listStamp(row) {
+  const r = row || {};
+  return (r.deleted === true && r.deletedAt) || r.updatedAt || r.createdAt || '';
+}
+
+// 名單的刪除上限。班級用 deletionCap（隨規模成長到幾十筆），名單本身只有幾十列，
+// 套同一條公式會寬到形同沒有。名單一輪要刪超過這個數，就該有人先看一眼。
+export function listDeletionCap(rowCount) {
+  return Math.max(3, Math.ceil((rowCount || 0) * 0.15));
+}
+
+// 「本機有、對面完全沒有」的那些（＝要新增到對面的）。抽成純函式的理由：這一段
+// 原本埋在 main() 的 I/O 中間、沒有任何測試，而它正是最嚴重那個 bug 的所在——
+// 把對面的墓碑濾掉再比，會讓「對面刪了、這邊還活著」被判成「對面缺這一筆」而推去復活，
+// 於是上游任何一個「這一輪不動」的決定都會被它悄悄推翻。
+//
+// **對面的墓碑算「對面有」。** 復活只能走 restoreRemote 那條明講 restore:true 的路。
+export function missingPushRows(localRows, remoteRows) {
+  const remoteAll = new Set((remoteRows || [])
+    .map((x) => String((x && x.email) || '').trim().toLowerCase()).filter(Boolean));
+  return (localRows || []).filter((x) => x && x.email && x.deleted !== true &&
+    !remoteAll.has(String(x.email).trim().toLowerCase()));
+}
+
 export function planListSync(localRows, remoteRows) {
-  const plan = { pull: [], push: [], undecided: [] };
+  const plan = {
+    pull: [], push: [], undecided: [],
+    deleteRemote: [], deleteLocal: [],
+    // 復活也要分開列：它會**重新給出一組授權**，跟一次內容編輯不是同一個量級，
+    // 必須讓人在信裡看到。
+    restoreRemote: [], restoreLocal: [],
+  };
   const byEmail = (rows) => new Map((rows || [])
     .filter((r) => r && r.email)
     .map((r) => [String(r.email).toLowerCase(), r]));
@@ -214,7 +248,45 @@ export function planListSync(localRows, remoteRows) {
     const r = R.get(email);
     if (!r) continue;                                  // 對面沒有 → 走既有的「新增」那條路
     if (rowContent(l) === rowContent(r)) continue;
-    const verdict = resolveByTimestamp(l.updatedAt, r.updatedAt);
+
+    const lDel = l.deleted === true, rDel = r.deleted === true;
+
+    // 兩邊都已經是墓碑：**沒有什麼可以決定的**，兩個都是死的。內容差異只是墓碑欄位
+    // （deletedAt／deletedBy／renamedTo）不同。判得出新舊就對齊，判不出就安靜跳過——
+    // 絕對不要報成「衝突」：其中一邊是匯入來的 deleted:true、沒有 deletedAt 時，
+    // 那筆會永遠掛在通知裡每 6 小時喊一次，而人根本沒有可以按的地方，
+    // 真正的衝突就淹在這種噪音裡。
+    if (lDel && rDel) {
+      const v = resolveByTimestamp(listStamp(l), listStamp(r));
+      if (v === 'push') plan.push.push(email);
+      else if (v === 'pull') plan.pull.push({ email, row: r });
+      continue;
+    }
+
+    // 一邊刪了、另一邊還活著。**這不是內容衝突，是「刪除」與「還活著」誰比較晚。**
+    //
+    // 規則跟班級那條路一致：**最後寫入者贏，含復活**（班級的測試就叫「這邊刪了、
+    // 那邊之後又改過且比較晚 → 修改贏，在這邊復活」）。名單這邊原本寫成「凍結、
+    // 交給人決定」，那與班級不一致，而且會把「有人在後台按了還原」也判成無解的衝突
+    // ——還原之後 updatedAt 是 now、對面墓碑的 deletedAt 永遠比它舊，於是那個人在
+    // 另一端永遠登不進去，而信上叫他「改成正確內容再存檔」也解不開（再存一次還是凍結）。
+    //
+    // 缺戳或同時間（verdict === 'freeze'）**讓刪除贏**：舊的匯入資料天生沒有 updatedAt，
+    // 凍結就等於永遠傳不過去（卡 16 天的形狀）。風險不對稱——「多刪一筆授權」是軟刪除、
+    // 後台按一下就還原；「已停權的人還登得進去」不是。
+    const verdict = resolveByTimestamp(listStamp(l), listStamp(r));
+    if (lDel !== rDel) {
+      if (lDel) {
+        if (verdict === 'pull') plan.restoreLocal.push({ email, row: r });
+        else plan.deleteRemote.push(email);
+      } else {
+        if (verdict === 'push') plan.restoreRemote.push(email);
+        else plan.deleteLocal.push({ email, row: r });
+      }
+      continue;
+    }
+
+    // 兩邊都活著＝單純的內容差異，照舊比戳、後改的贏。
     if (verdict === 'push') plan.push.push(email);
     else if (verdict === 'pull') plan.pull.push({ email, row: r });
     else plan.undecided.push(email);
@@ -532,6 +604,12 @@ async function main() {
   // 走 GAS 上的兩個專用通道。**users／staffLeads／staffAssistants 只拉不推**——那三份
   // 等於管理員權限，寫入的路留著就是把「憑一組存在 .env 的密碼變成管理員」這條路留著。
   // 所以：那三份以一般版為準（拉下來覆蓋本機）；deptAssistants／safetyOfficers 才雙向。
+  //
+  // 這三個累積器宣告在 try 之外：名單同步中途失敗時，**已經判定出來的問題還是要寄信**。
+  const listConflicts = [];          // 兩邊都改過、判不出新舊 → 等人決定
+  const listDeletes = [];            // 已傳播的刪除 → 要讓人知道（刪除是破壞性動作）
+  const listRestores = [];           // 已傳播的復原 → 這是「重新給出授權」，一樣要讓人知道
+  let listMassDeleteBlocked = 0;     // 一輪要刪太多被擋下的筆數
   try {
     const remoteLists = (await call({
       action: 'syncGetConfigLists', rootFolderId: env.GAS_ROOT_FOLDER_ID, sessionToken: token,
@@ -580,8 +658,80 @@ async function main() {
 
     // 既有列的內容對齊（後改的贏）。缺這一段，兩邊的分機／姓名會各自漂移到天荒地老。
     const listPushRows = {};
+    const listDeleteRows = {};              // 要在一般版標記為刪除的
+    const listRestoreRows = {};             // 要在一般版復原的（帶 restore:true）
     for (const k of ['deptAssistants', 'safetyOfficers']) {
       const lp = planListSync(cfg[k] || [], remoteLists[k] || []);
+
+      // ── 刪除傳播的安全網 ──────────────────────────────────────────────
+      // 一輪之內要刪太多就整批不刪。**注意這張網防的不是「對面讀壞」**：讀壞會讓
+      // 對面的名單變空，而空的那邊在上面走的是 `if (!r) continue`（對面沒有＝不動），
+      // 傳播不出刪除。這張網防的是「配對或判斷寫錯」那一類。
+      const delWanted = lp.deleteRemote.length + lp.deleteLocal.length;
+      const cap = listDeletionCap((cfg[k] || []).length);
+      if (delWanted > cap && !process.argv.includes('--allow-mass-delete')) {
+        console.log('  ⛔ 名單 ' + k + ' 這一輪要傳播 ' + delWanted + ' 筆刪除，超過上限 ' + cap +
+          '。**這一批一筆都不刪**（其他同步照常）。確認過真的要刪這麼多，才加 --allow-mass-delete。');
+        listMassDeleteBlocked += delWanted;
+        lp.deleteRemote = []; lp.deleteLocal = [];
+      }
+
+      if (lp.deleteRemote.length) {
+        const byEmail = new Map((cfg[k] || []).map((x) => [String((x && x.email) || '').toLowerCase(), x]));
+        // 只送 email ＋ deleted:true。整列送過去的話，GAS 端的 applyUpsertDeleteFields_
+        // 會把我們這邊的欄位一起蓋上去，而這一趟要表達的只有「這個人沒了」。
+        listDeleteRows[k] = lp.deleteRemote.map((e) => ({
+          email: (byEmail.get(e) || {}).email || e, deleted: true,
+        }));
+        console.log('  🗑 名單（快速版刪了 → 一般版也刪）：' + k + ' ' + lp.deleteRemote.length +
+          ' 筆：' + lp.deleteRemote.slice(0, 6).join('、') + (apply ? '' : '（預演，未寫入）'));
+      }
+      if (lp.deleteLocal.length) {
+        const rows = cfg[k] || [];
+        lp.deleteLocal.forEach(function (hit) {
+          const i = rows.findIndex((x) => String((x && x.email) || '').toLowerCase() === hit.email);
+          // 整列換成一般版那一版（帶著它的 deletedAt／deletedBy）。自己另外生一組戳的話，
+          // 兩邊的內容永遠不一致，下一輪又互相判成「有差異」，churn 到天荒地老。
+          if (i !== -1) rows[i] = Object.assign({}, hit.row);
+        });
+        cfg[k] = rows;
+        if (apply) {
+          const tmp5 = cfgPath + '.tmp5-' + process.pid;
+          fs.writeFileSync(tmp5, JSON.stringify(cfg, null, 2), { mode: 0o600 });
+          fs.renameSync(tmp5, cfgPath);
+        }
+        lp.deleteLocal.forEach((h) => listDeletes.push('快速版刪除 ' + k + '/' + h.email));
+        console.log('  🗑 名單（一般版刪了 → 快速版也刪）：' + k + ' ' + lp.deleteLocal.length +
+          ' 筆：' + lp.deleteLocal.map((x) => x.email).slice(0, 6).join('、') + (apply ? '' : '（預演，未寫入）'));
+      }
+
+      // 復活：對面在刪除之後又活過來（多半是有人在後台按了還原），而且比較晚。
+      if (lp.restoreLocal.length) {
+        const rows = cfg[k] || [];
+        lp.restoreLocal.forEach(function (hit) {
+          const i = rows.findIndex((x) => String((x && x.email) || '').toLowerCase() === hit.email);
+          if (i !== -1) rows[i] = Object.assign({}, hit.row);
+        });
+        cfg[k] = rows;
+        if (apply) {
+          const tmp6 = cfgPath + '.tmp6-' + process.pid;
+          fs.writeFileSync(tmp6, JSON.stringify(cfg, null, 2), { mode: 0o600 });
+          fs.renameSync(tmp6, cfgPath);
+        }
+        lp.restoreLocal.forEach((h) => listRestores.push('快速版復原 ' + k + '/' + h.email));
+        console.log('  ♻️ 名單（一般版復原了 → 快速版也復原）：' + k + ' ' + lp.restoreLocal.length +
+          ' 筆：' + lp.restoreLocal.map((x) => x.email).slice(0, 6).join('、') + (apply ? '' : '（預演，未寫入）'));
+      }
+      if (lp.restoreRemote.length) {
+        const byEmail = new Map((cfg[k] || []).map((x) => [String((x && x.email) || '').toLowerCase(), x]));
+        // **restore:true 是明講的意圖。** GAS 端的 noResurrect 預設擋下所有「送一筆活的
+        // 蓋掉墓碑」，只有帶著這個旗子的才放行——那是「不小心復活」與「刻意復原」的分界。
+        listRestoreRows[k] = lp.restoreRemote.map((e) => Object.assign({}, byEmail.get(e), { restore: true }))
+          .filter((x) => x && x.email);
+        lp.restoreRemote.forEach((e) => listRestores.push('一般版復原 ' + k + '/' + e));
+        console.log('  ♻️ 名單（快速版復原了 → 一般版也復原）：' + k + ' ' + lp.restoreRemote.length +
+          ' 筆：' + lp.restoreRemote.slice(0, 6).join('、') + (apply ? '' : '（預演，未寫入）'));
+      }
       if (lp.pull.length) {
         const rows = cfg[k] || [];
         lp.pull.forEach(function (hit) {
@@ -604,19 +754,37 @@ async function main() {
           lp.push.slice(0, 6).join('、'));
       }
       if (lp.undecided.length) {
+        // **一定要進通知。** 這一段原本只印到 journal，而沒有人會主動去看 journal——
+        // 2026-09-04 的 15 筆就是這樣每 5 分鐘喊一次、喊了 16 天沒有任何人知道。
+        lp.undecided.forEach((e) => listConflicts.push(k + '/' + e));
         console.log('  ⚠️ 名單內容兩邊不同、判不出新舊（都不動）：' + k + ' ' +
           lp.undecided.length + ' 筆：' + lp.undecided.slice(0, 8).join('、'));
       }
     }
 
     // 本機有、遠端沒有的推上去（整份送，GAS 端逐筆走既有的 upsert action）
+    //
+    // ⚠️ **對面的墓碑要算「對面有」。** 舊寫法把遠端的已刪除列濾掉再比，於是
+    // 「遠端是墓碑、本機還活著」被判成「對面缺這一筆」→ 整列推上去 → 遠端的
+    // applyUpsertDeleteFields_ 收到沒帶 deleted 的列就寫 deleted:false，把對面的刪除
+    // **復活**。後果比聽起來嚴重：上面任何一個「這一輪不動」的分支（刪除超過上限被擋下、
+    // 判不出新舊而凍結）都會被這一段變成「復活」——信上寫「已擋下、一筆都沒刪」，
+    // 實際是 5 分鐘內把對面管理員剛做的批次刪除靜靜地撤銷了。
+    //
+    // 所以這裡比對的是**遠端的全部列（含墓碑）**。真的要復活，只有一條路：
+    // planListSync 判定「這邊比較晚」並列進 restoreRemote，那一條會明講 restore:true。
     const pushLists = Object.assign({}, listPushRows);
     for (const k of ['deptAssistants', 'safetyOfficers']) {
-      const localRows = (cfg[k] || []).filter((x) => x && !x.deleted);
-      const remoteRows = (remoteLists[k] || []).filter((x) => x && !x.deleted);
-      const remoteByEmail = new Set(remoteRows.map((x) => String(x.email || '').toLowerCase()));
-      const missing = localRows.filter((x) => !remoteByEmail.has(String(x.email || '').toLowerCase()));
+      const missing = missingPushRows(cfg[k] || [], remoteLists[k] || []);
       if (missing.length) pushLists[k] = (pushLists[k] || []).concat(missing);
+    }
+    // 刪除跟其他更動走同一趟 syncPutConfigLists（GAS 端逐筆走既有的 upsert，
+    // 帶 deleted:true 就是軟刪除、會寫稽核、後台「已刪除項目」可還原）。
+    for (const k of Object.keys(listDeleteRows)) {
+      pushLists[k] = (pushLists[k] || []).concat(listDeleteRows[k]);
+    }
+    for (const k of Object.keys(listRestoreRows)) {
+      pushLists[k] = (pushLists[k] || []).concat(listRestoreRows[k]);
     }
     if (Object.keys(pushLists).length) {
       const n = Object.keys(pushLists).map((k) => k + ' ' + pushLists[k].length).join('、');
@@ -626,6 +794,13 @@ async function main() {
         });
         console.log('  名單（快速版→一般版）：' + JSON.stringify(r.applied) +
           (r.rejected && r.rejected.length ? '，被拒 ' + r.rejected.length + ' 筆' : ''));
+        // **推成功之後才登記。** 先登記後呼叫的話，GAS 打嗝那一輪會寄出一封宣稱
+        // 「已在一般版刪除」的信，而其實一筆都沒送到；下一輪同簽章被去重壓住，
+        // 收件人就以為刪掉了。
+        const rejectedKeys = new Set((r.rejected || []).map((x) => String(x).split('：')[0]));
+        Object.keys(listDeleteRows).forEach((k2) => listDeleteRows[k2].forEach((row) => {
+          if (!rejectedKeys.has(k2 + '/' + row.email)) listDeletes.push('一般版刪除 ' + k2 + '/' + row.email);
+        }));
         // 只印數字沒有用——看的人需要知道「為什麼」才處理得了。
         (r.rejected || []).slice(0, 8).forEach((x) => console.log('     ' + x));
         if ((r.rejected || []).length > 8) console.log('     …其餘 ' + (r.rejected.length - 8) + ' 筆同類');
@@ -833,6 +1008,12 @@ async function main() {
     deletedRemote: apply ? deletedRemote : [],
     deletedLocal: apply ? doDeleteLocal.slice() : [],
     massDeleteBlocked: massDelete ? delCount : 0,
+    // 名單（系辦助理／校安人員）的部分。這兩個欄位以前不存在，所以名單卡住時
+    // 一封信都不會寄——2026-09-04 的 15 筆因此潛伏了 16 天。
+    listConflicts: listConflicts,
+    listDeletes: apply ? listDeletes : [],
+    listRestores: apply ? listRestores : [],
+    listMassDeleteBlocked: listMassDeleteBlocked,
   });
   if (plan.conflict.length) process.exitCode = 2;
 }
@@ -903,24 +1084,32 @@ function writeAlertState(dataDir, patch) {
 // 一天就是 288 封，收信的人三天後就會把它整條規則丟進垃圾桶——那等於沒有通知。
 // 問題全部排除時另外寄一封「已排除」，讓人知道可以不用再管了（只寄一次）。
 async function notifyIfChanged({ dataDir, env, cwd, conflicts, pushFailed, overwritten, pulled, aborted,
-                                 abortKey, abortedRounds, deletedRemote, deletedLocal, massDeleteBlocked }) {
+                                 abortKey, abortedRounds, deletedRemote, deletedLocal, massDeleteBlocked,
+                                 listConflicts, listDeletes, listRestores, listMassDeleteBlocked }) {
   overwritten = overwritten || [];
   pulled = pulled || [];
   aborted = aborted || '';
   deletedRemote = deletedRemote || [];
   deletedLocal = deletedLocal || [];
   massDeleteBlocked = massDeleteBlocked || 0;
+  listConflicts = listConflicts || [];
+  listDeletes = listDeletes || [];
+  listRestores = listRestores || [];
+  listMassDeleteBlocked = listMassDeleteBlocked || 0;
   const signature = JSON.stringify({
     c: conflicts.slice().sort(), f: pushFailed.slice().sort(),
     o: overwritten.map(function (x) { return x.id + '@' + (x.at || ''); }).sort(),
     // 中止用**穩定的種類**進簽章，不是會變動的理由字串（見 remoteSanity 的 kind）。
     p: pulled.slice().sort(), a: aborted ? (abortKey || aborted) : '',
     dr: deletedRemote.slice().sort(), dl: deletedLocal.slice().sort(), md: massDeleteBlocked,
+    lc: listConflicts.slice().sort(), ld: listDeletes.slice().sort(),
+    lr: listRestores.slice().sort(), lmd: listMassDeleteBlocked,
   });
   const st = readAlertState(dataDir);
   const last = st.signature || '';
   const clean = !conflicts.length && !pushFailed.length && !overwritten.length && !pulled.length && !aborted
-    && !deletedRemote.length && !deletedLocal.length && !massDeleteBlocked;
+    && !deletedRemote.length && !deletedLocal.length && !massDeleteBlocked
+    && !listConflicts.length && !listDeletes.length && !listRestores.length && !listMassDeleteBlocked;
   const now = Date.now();
   const same = signature === last;
   const since = same && st.since ? st.since : new Date(now).toISOString();
@@ -982,6 +1171,29 @@ async function notifyIfChanged({ dataDir, env, cwd, conflicts, pushFailed, overw
             '較早的那一版已被覆蓋。若被覆蓋的才是對的，請重新輸入一次：\n  ' +
             overwritten.map(function (o) { return o.id + '（覆蓋掉' + o.side + ' ' + (o.at || '無時間') + ' 的版本）'; }).join('\n  ')
           : '',
+        listDeletes.length
+          ? '\n【名單已傳播刪除】系辦助理／校安人員名單的刪除已同步到另一邊（**軟刪除**，' +
+            '從後台「已刪除項目」可以還原）：\n  ' + listDeletes.join('\n  ') +
+            '\n\n若有一筆是誤刪，到後台還原它，下一輪同步會把還原也帶到另一邊。'
+          : '',
+        listRestores.length
+          ? '\n【名單已傳播復原】這些人在一邊被復原（後台按了還原、或用同一個信箱重新加回來），' +
+            '而且比那一邊的刪除更晚，所以另一邊也跟著復原——**等於重新給出一組授權**，' +
+            '請確認這是預期的：\n  ' + listRestores.join('\n  ') +
+            '\n\n如果不該復原，到後台把它刪掉（兩邊任一邊都可以，下一輪會傳過去）。'
+          : '',
+        listMassDeleteBlocked
+          ? '\n【已擋下名單的大量刪除】這一輪要傳播 ' + listMassDeleteBlocked +
+            ' 筆名單刪除（系辦助理／校安人員），超過安全上限，**這一批一筆都沒有刪，也沒有推任何東西上去**。\n\n' +
+            '如果那真的是有人刻意刪了那麼多人，請人工確認後執行一次帶 --allow-mass-delete 的同步；' +
+            '如果不是，請先查為什麼會有這麼多人消失。'
+          : '',
+        listConflicts.length
+          ? '\n【名單判不出新舊】同一個人在兩邊的資料不一樣，而**兩邊都沒有可用的時間戳**，' +
+            '所以系統兩邊都沒有動：\n  ' + listConflicts.join('\n  ') +
+            '\n\n處理方式：到任一邊把那個人的資料改成正確的內容並存檔——存檔會蓋上新的時間戳，' +
+            '下一輪同步就判得出來、會自動對齊。（兩邊都不動的話它會一直卡在這裡。）'
+          : '',
         pushFailed.length
           ? '\n【推送失敗】這些班改不上一般版：\n  ' + pushFailed.join('\n  ') +
             '\n\n最常見的原因是同步帳號沒有掛到那個系所（新增系所之後要讓它的系所清單跟上）。'
@@ -1001,6 +1213,10 @@ async function notifyIfChanged({ dataDir, env, cwd, conflicts, pushFailed, overw
          (deletedRemote.length + deletedLocal.length) ? '刪除 ' + (deletedRemote.length + deletedLocal.length) : '',
          pulled.length ? '本機被覆蓋 ' + pulled.length : '',
          overwritten.length ? '自動覆蓋 ' + overwritten.length : '',
+         listConflicts.length ? '名單衝突 ' + listConflicts.length : '',
+         listDeletes.length ? '名單刪除 ' + listDeletes.length : '',
+         listRestores.length ? '名單復原 ' + listRestores.length : '',
+         listMassDeleteBlocked ? '擋下名單大量刪除' : '',
          pushFailed.length ? '推送失敗 ' + pushFailed.length : '']
           .filter(Boolean).join('、') + '）',
       body: lines.filter(function (x) { return x !== ''; }).join('\n'),

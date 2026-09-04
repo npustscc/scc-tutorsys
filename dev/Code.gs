@@ -4235,6 +4235,7 @@ function upsertDeptAssistantCore_(params, ctx, userEmail) {
       const chk = normalizeDeptAssistantDeptIds_(entry.deptIds, departments);
       if (!chk.ok) throw new Error(chk.error);
       next = Object.assign({}, entry, { deptIds: chk.deptIds, ext: String(entry.ext || '').trim().slice(0, 20) });
+      delete next.restore;      // 傳輸用的旗子，不可以留在資料裡（會讓兩邊的內容永遠比不相等）
     }
     config.deptAssistants = config.deptAssistants || [];
     // **不要讓同步復活墓碑。** applyUpsertDeleteFields_ 對「沒帶 deleted」的輸入會強制寫
@@ -4246,14 +4247,25 @@ function upsertDeptAssistantCore_(params, ctx, userEmail) {
     //
     // 比對刻意獨立用小寫，不跟下面的 findIndex 共用：findIndex 是大小寫敏感的，
     // 墓碑的大小寫不同時它找不到 → 會新增一列活的，等於用另一種方式復活。
-    if (params.noResurrect === true && !isDelete) {
+    // entry.restore === true ＝**明講的復原**：同步已經判定「這一邊比較晚」
+    // （多半是有人在後台按了還原）。差別在意圖：擋的是「不小心復活」，
+    // 不是「刻意復原」。沒有這條分界，還原就永遠傳不到另一邊，那個人在使用者
+    // 實際打開的那一端永遠登不進去。
+    if (params.noResurrect === true && !isDelete && entry.restore !== true) {
       const lower_ = String(entry.email).trim().toLowerCase();
       const tomb_ = (config.deptAssistants || []).filter(function (s) {
         return s && s.deleted === true && String(s.email || '').trim().toLowerCase() === lower_;
       })[0];
       if (tomb_) throw new Error('這一筆在這邊已經刪除，同步不會把它復活（要復原請在後台操作）');
     }
-    const idx = config.deptAssistants.findIndex(function (s) { return s && s.email === entry.email; });
+    // **比對一律小寫。** 原本是大小寫敏感的，而歷史資料同時存在 'A@x' 與 'a@x'
+    // 兩種寫法（planDeptAssistantRename_ 的註解已經承認這件事）。後果是刪除會
+    // 找不到活的那一列，於是**追加一筆墓碑、把活的留在原地**——那一列照樣通得過
+    // resolveRoles_，也就是刪了等於沒刪，而回報是成功。
+    const lowerKey_ = String(entry.email).trim().toLowerCase();
+    const idx = config.deptAssistants.findIndex(function (s) {
+      return s && String(s.email || '').trim().toLowerCase() === lowerKey_;
+    });
     const merged = applyUpsertDeleteFields_(idx === -1 ? {} : config.deptAssistants[idx], next, userEmail, now);
     if (idx === -1) config.deptAssistants.push(merged); else config.deptAssistants[idx] = merged;
     writeJsonPath_('config.json', config, ctx);
@@ -4782,7 +4794,7 @@ function upsertSafetyOfficerCore_(params, ctx, userEmail) {
     //
     // 比對刻意獨立用小寫，不跟下面的 findIndex 共用：findIndex 是大小寫敏感的，
     // 墓碑的大小寫不同時它找不到 → 會新增一列活的，等於用另一種方式復活。
-    if (params.noResurrect === true && !isDelete) {
+    if (params.noResurrect === true && !isDelete && entry.restore !== true) {
       const lower_ = email;
       const tomb_ = (config.safetyOfficers || []).filter(function (s) {
         return s && s.deleted === true && String(s.email || '').trim().toLowerCase() === lower_;

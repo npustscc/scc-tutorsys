@@ -6,7 +6,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert');
-const { planSync, projectClass, planListSync, remoteSanity, suspiciousPulls, deletionCap, resolveByTimestamp, confirmRemoteDeletes, escalation, shouldNotifyAbort, ABORT_QUIET_ROUNDS, loginLooksHiccup } = require('node:module')
+const { planSync, projectClass, planListSync, remoteSanity, suspiciousPulls, deletionCap, resolveByTimestamp, confirmRemoteDeletes, escalation, shouldNotifyAbort, ABORT_QUIET_ROUNDS, loginLooksHiccup, listStamp, listDeletionCap, missingPushRows } = require('node:module')
   .createRequire(__filename)('../server/scripts/sync-with-gas.mjs');
 
 const C = (name, ext) => ({ name: name, displayName: name, deptId: 'D', systemId: null,
@@ -548,4 +548,121 @@ test('🔒 班數縮水：理由帶著變動的班數，但種類要一樣（簽
 
 test('🔒 0 班與班數縮水是不同的種類（診斷不一樣，不可以合併去重）', () => {
   assert.notEqual(remoteSanity(0, 400, {}).kind, remoteSanity(12, 400, {}).kind);
+});
+
+// ── 名單（系辦助理／校安人員）的刪除傳播 ─────────────────────────────────
+// 2026-09-04 事故：有人在快速版刪掉 15 個系辦助理，刪除從來沒有傳到一般版，
+// 那 15 個帳號在公開入口上多活了 16 天。根因是判新舊比的是 updatedAt，而一般版
+// 那些列（匯入來的、沒人在那邊編輯過）**根本沒有 updatedAt** → 缺戳就凍結。
+const A = (email, over) => Object.assign({ email: email, name: '甲', ext: '1234' }, over || {});
+const DEAD = (email, at, over) => A(email, Object.assign({
+  deleted: true, deletedAt: at, deletedBy: 'someone@example.com' }, over || {}));
+
+test('🔒 這邊刪了、那邊還活著且沒有時間戳 → 把刪除推過去（卡 16 天的那個形狀）', () => {
+  const p = planListSync([DEAD('a@x', '2026-08-19T10:00:00Z')], [A('a@x')]);
+  assert.deepEqual(p.deleteRemote, ['a@x']);
+  assert.deepEqual([p.undecided, p.push, p.pull], [[], [], []]);
+});
+
+test('🔒 那邊刪了、這邊還活著且沒有時間戳 → 這邊也刪', () => {
+  const p = planListSync([A('a@x')], [DEAD('a@x', '2026-08-19T10:00:00Z')]);
+  assert.deepEqual(p.deleteLocal.map((x) => x.email), ['a@x']);
+  assert.equal(p.deleteLocal[0].row.deleted, true, '要帶著對面那一版的墓碑欄位，否則下一輪又判成有差異');
+  assert.deepEqual([p.undecided, p.deleteRemote], [[], []]);
+});
+
+// 復活：規則跟班級那條路一致（「這邊刪了、那邊之後又改過且比較晚 → 修改贏，在這邊復活」）。
+// 原本這裡寫成「凍結、交給人決定」，那不只與班級不一致，還會把「有人在後台按了還原」
+// 判成無解的衝突——還原後 updatedAt 是 now、對面墓碑的 deletedAt 永遠比它舊，
+// 於是那個人在另一端永遠登不進去，而信上叫他「改成正確內容再存檔」也解不開。
+test('🔒 這邊刪了、那邊在那之後又活過來（比較晚）→ 這邊也復活，不是凍結', () => {
+  const p = planListSync(
+    [DEAD('a@x', '2026-08-19T10:00:00Z')],
+    [A('a@x', { ext: '9999', updatedAt: '2026-08-20T10:00:00Z' })]);
+  assert.deepEqual(p.restoreLocal.map((x) => x.email), ['a@x']);
+  assert.deepEqual([p.undecided, p.deleteRemote, p.deleteLocal], [[], [], []]);
+});
+
+test('🔒 那邊刪了、這邊在那之後又活過來（比較晚）→ 推復活過去', () => {
+  const p = planListSync(
+    [A('a@x', { ext: '9999', updatedAt: '2026-08-20T10:00:00Z' })],
+    [DEAD('a@x', '2026-08-19T10:00:00Z')]);
+  assert.deepEqual(p.restoreRemote, ['a@x']);
+  assert.deepEqual([p.undecided, p.deleteRemote, p.deleteLocal], [[], [], []]);
+});
+
+test('🔒 兩邊都已經是墓碑、其中一邊沒有 deletedAt → 不可以報成衝突', () => {
+  // 匯入來的 deleted:true 沒有 deletedAt。報成衝突的話它會永遠掛在通知裡每 6 小時
+  // 喊一次，而人根本沒有可以按的地方——真正的衝突就淹在這種噪音裡。
+  const p = planListSync(
+    [DEAD('a@x', '2026-08-19T10:00:00Z')],
+    [A('a@x', { deleted: true })]);
+  assert.deepEqual(p.undecided, []);
+  assert.deepEqual([p.deleteRemote, p.deleteLocal, p.restoreLocal, p.restoreRemote], [[], [], [], []]);
+});
+
+// ── 最嚴重的那個洞：「這一輪不動」的決定不可以被推送段悄悄推翻 ──────────────
+// 舊寫法把遠端的已刪除列濾掉再比，於是「遠端是墓碑、本機還活著」被判成
+// 「對面缺這一筆」→ 整列推上去 → 遠端把 deleted 寫回 false，把刪除復活。
+// 後果：刪除超過上限被擋下、或判不出新舊而凍結的那些列，全都會被這一段推去復活，
+// 而信上寫的是「已擋下、一筆都沒刪」。
+test('🔒 對面是墓碑、這邊還活著 → 不可以當成「對面缺這一筆」推去復活', () => {
+  const rows = missingPushRows([A('a@x')], [DEAD('a@x', '2026-08-19T10:00:00Z')]);
+  assert.deepEqual(rows, [], '對面的墓碑要算「對面有」');
+});
+
+test('🔒 大小寫不同的墓碑也算「對面有」', () => {
+  const rows = missingPushRows([A('a@x')], [DEAD('A@X', '2026-08-19T10:00:00Z')]);
+  assert.deepEqual(rows, []);
+});
+
+test('對面真的完全沒有這一筆 → 照舊推上去（新增的路不可以被堵死）', () => {
+  const rows = missingPushRows([A('a@x'), A('b@x')], [DEAD('b@x', '2026-08-19T10:00:00Z')]);
+  assert.deepEqual(rows.map((x) => x.email), ['a@x']);
+});
+
+test('本機自己的墓碑不推上去（那不是「新增」）', () => {
+  assert.deepEqual(missingPushRows([DEAD('a@x', '2026-08-19T10:00:00Z')], []), []);
+});
+
+test('🔒 這邊刪了、那邊的編輯比刪除還早 → 刪除贏，照樣推過去', () => {
+  const p = planListSync(
+    [DEAD('a@x', '2026-08-19T10:00:00Z')],
+    [A('a@x', { ext: '9999', updatedAt: '2026-08-18T10:00:00Z' })]);
+  assert.deepEqual(p.deleteRemote, ['a@x']);
+});
+
+test('🔒 對面完全沒有這一列 → 一筆都不刪（讀壞成空名單不可以觸發刪除）', () => {
+  const p = planListSync([DEAD('a@x', '2026-08-19T10:00:00Z'), A('b@x')], []);
+  assert.deepEqual([p.deleteRemote, p.deleteLocal, p.undecided], [[], [], []]);
+});
+
+test('兩邊都已刪除、只有墓碑欄位不同 → 走內容比對，後刪的那一版贏', () => {
+  const p = planListSync(
+    [DEAD('a@x', '2026-08-19T10:00:00Z')],
+    [DEAD('a@x', '2026-08-20T10:00:00Z')]);
+  assert.deepEqual(p.pull.map((x) => x.email), ['a@x']);
+  assert.deepEqual([p.deleteRemote, p.deleteLocal], [[], []]);
+});
+
+test('兩邊都活著 → 比時間戳，後改的贏', () => {
+  const p = planListSync(
+    [A('a@x', { ext: '1111', updatedAt: '2026-08-20T10:00:00Z' })],
+    [A('a@x', { ext: '2222', updatedAt: '2026-08-19T10:00:00Z' })]);
+  assert.deepEqual(p.push, ['a@x']);
+});
+
+test('🔒 已刪除的列要用 deletedAt 當戳（用 updatedAt 的話刪除永遠顯得比對面舊）', () => {
+  // 刪除前最後一次編輯是 8/10，刪除是 8/19。對面 8/15 改過。
+  const row = DEAD('a@x', '2026-08-19T10:00:00Z', { updatedAt: '2026-08-10T10:00:00Z' });
+  assert.equal(listStamp(row), '2026-08-19T10:00:00Z');
+  const p = planListSync([row], [A('a@x', { updatedAt: '2026-08-15T10:00:00Z' })]);
+  assert.deepEqual(p.deleteRemote, ['a@x'], '用 updatedAt 判的話這裡會變成 undecided，刪除就永遠傳不過去');
+});
+
+test('名單的刪除上限：小名單至少 3 筆，大名單隨規模成長', () => {
+  assert.equal(listDeletionCap(0), 3);
+  assert.equal(listDeletionCap(10), 3);
+  assert.equal(listDeletionCap(54), 9);
+  assert.ok(listDeletionCap(200) > listDeletionCap(54));
 });

@@ -165,3 +165,32 @@ test('一般的編輯（不是刪除）→ 帳號一個字都不動', () => {
   S.upsertDeptAssistantCore_({ deptAssistant: { email: 'a@x.com', name: '甲乙', deptIds: ['農園系'] } }, {}, 'boss@x.com');
   assert.ok(S.__store['localAccounts.json']['a@x.com']);
 });
+
+// ── restore:true 是「不小心復活」與「刻意復原」的分界 ─────────────────────────
+test('🔒 同步明講 restore:true → 放行（不然後台按的「還原」永遠傳不到另一邊）', () => {
+  const S = makeUpsertSandbox([TOMB]);
+  assert.doesNotThrow(() => S.upsertDeptAssistantCore_(
+    { deptAssistant: { email: 'a@x.com', name: '甲', deptIds: ['農園系'], restore: true }, noResurrect: true },
+    {}, 'importer@heartnpust.tw'));
+  const row = S.__store['config.json'].deptAssistants[0];
+  assert.equal(row.deleted, false, '要真的復原');
+  assert.equal(row.restore, undefined, '🔒 旗子不可以留在資料裡——留著兩邊的內容就永遠比不相等，變成無限互推');
+});
+
+test('🔒 沒帶 restore 的活列照舊被擋（分界要真的是分界）', () => {
+  const S = makeUpsertSandbox([TOMB]);
+  assert.throws(() => S.upsertDeptAssistantCore_(
+    { deptAssistant: { email: 'a@x.com', name: '甲', deptIds: ['農園系'] }, noResurrect: true },
+    {}, 'importer@heartnpust.tw'), /已經刪除/);
+});
+
+// ── 大小寫：刪除必須命中活的那一列 ───────────────────────────────────────────
+// 歷史資料同時存在 'A@x' 與 'a@x' 兩種寫法。原本 findIndex 是大小寫敏感的，於是刪除
+// 會追加一筆墓碑、把活的留在原地——那一列照樣通得過 resolveRoles_，刪了等於沒刪。
+test('🔒 白名單那列是大寫、刪除送小寫 → 要刪到它，不可以另外長出一筆墓碑', () => {
+  const S = makeUpsertSandbox([{ email: 'A@X.com', name: '甲', deptIds: ['農園系'] }]);
+  S.upsertDeptAssistantCore_({ deptAssistant: { email: 'a@x.com', deleted: true } }, {}, 'boss@x.com');
+  const rows = S.__store['config.json'].deptAssistants;
+  assert.equal(rows.length, 1, '不可以多長出一列');
+  assert.equal(rows[0].deleted, true, '活的那一列要真的變成墓碑');
+});
