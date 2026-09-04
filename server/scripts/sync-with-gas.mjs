@@ -204,6 +204,41 @@ export function rowContent(row) {
     .forEach((k) => { out[k] = row[k]; });
   return JSON.stringify(out);
 }
+// ── 白名單刪掉一個人 → 他在**這一側**的登入帳號也要收掉 ────────────────────────
+//
+// Code.gs 的 cleanupLocalAccountIfOrphan_ 已經在 doPost 那條路上做了這件事。問題是
+// 同步把「對面刪了」落地到本機時是**直接寫 config.json**，不經過 doPost——於是從對面
+// 傳過來的刪除只收了授權、沒收帳號，「刪白名單就順手收帳號」這個承諾只有一半是真的。
+//
+// 政策必須跟 Code.gs 那支**一模一樣**（test/ 有一條等價測試：同一組輸入兩邊要給同樣的答案，
+// 不一樣就紅燈）。
+export function stillHasListIdentity(config, emailLower, bootstrapAdmins) {
+  const c = config || {};
+  const alive = (rows) => (rows || []).some((s) => s && s.deleted !== true &&
+    String((s && s.email) || '').trim().toLowerCase() === emailLower);
+  if (alive(c.deptAssistants)) return true;
+  if (alive(c.safetyOfficers)) return true;
+  if (alive(c.staffLeads)) return true;
+  if (alive(c.staffAssistants)) return true;
+  const uk = Object.keys(c.users || {}).filter((k) => String(k).trim().toLowerCase() === emailLower)[0];
+  const u = uk === undefined ? undefined : (c.users || {})[uk];
+  if (u && u.disabled !== true && u.deleted !== true) return true;
+  if ((bootstrapAdmins || []).some((e) => String(e).trim().toLowerCase() === emailLower)) return true;
+  return false;
+}
+
+// BOOTSTRAP_ADMINS 是硬編碼在 Code.gs 裡的破窗帳號，而其中一個**不在 config 的任何名單裡**
+// （2026-09-04 查證：config.users 是空的），只靠這份清單保護。
+// **不要在這裡另抄一份**——抄了就會有一天兩邊不一樣，而那一天的後果是把唯一還進得去
+// 後台的帳號刪掉。從 Code.gs 讀；讀不到就回 null，呼叫端據此**整段跳過、一個帳號都不動**。
+export function readBootstrapAdmins(codeGsText) {
+  const m = /const\s+BOOTSTRAP_ADMINS\s*=\s*\[([^\]]*)\]/.exec(String(codeGsText || ''));
+  if (!m) return null;
+  const out = (m[1].match(/'[^']*'|"[^"]*"/g) || []).map((x) => x.slice(1, -1).trim().toLowerCase())
+    .filter(Boolean);
+  return out.length ? out : null;
+}
+
 // 名單列的「最後發生的事」是什麼時候。**已刪除的列要用 deletedAt**——用 updatedAt 會拿
 // 「刪除前最後一次編輯」去跟對面比，於是刪除永遠顯得比對面舊，就永遠推不過去。
 // 班級那條路 2026-08-19 就修好了這件事，名單一直沒跟上，代價是 2026-09-04 的 15 筆
@@ -701,6 +736,36 @@ async function main() {
           fs.renameSync(tmp5, cfgPath);
         }
         lp.deleteLocal.forEach((h) => listDeletes.push('快速版刪除 ' + k + '/' + h.email));
+        // 授權沒了，認證也要跟著沒。**讀不到 BOOTSTRAP_ADMINS 就一個帳號都不動**——
+        // 寧可留下一個該收的帳號（還有通知會講），也不要冒險刪掉破窗帳號。
+        const admins = readBootstrapAdmins(readCodeGsSafe(cwd));
+        if (admins === null) {
+          console.log('  ⚠️ 讀不到 Code.gs 的 BOOTSTRAP_ADMINS，這一輪不動任何登入帳號');
+        } else {
+          const usersPath = path.join(dataDir, 'users.json');
+          let accounts = null;
+          try { accounts = JSON.parse(fs.readFileSync(usersPath, 'utf8')); } catch (e) { accounts = null; }
+          if (accounts) {
+            const removed = [];
+            lp.deleteLocal.forEach(function (h) {
+              if (stillHasListIdentity(cfg, h.email, admins)) return;
+              const key = Object.keys(accounts).filter((x) => String(x).trim().toLowerCase() === h.email)[0];
+              if (key === undefined) return;
+              delete accounts[key];
+              removed.push(key);
+            });
+            if (removed.length) {
+              if (apply) {
+                const tmpU = usersPath + '.tmp-' + process.pid;
+                fs.writeFileSync(tmpU, JSON.stringify(accounts, null, 2), { mode: 0o600 });
+                fs.renameSync(tmpU, usersPath);
+              }
+              removed.forEach((e) => listDeletes.push('快速版登入帳號 ' + e));
+              console.log('  🔑 順手收掉快速版的登入帳號：' + removed.join('、') +
+                (apply ? '' : '（預演，未寫入）'));
+            }
+          }
+        }
         console.log('  🗑 名單（一般版刪了 → 快速版也刪）：' + k + ' ' + lp.deleteLocal.length +
           ' 筆：' + lp.deleteLocal.map((x) => x.email).slice(0, 6).join('、') + (apply ? '' : '（預演，未寫入）'));
       }
@@ -1059,6 +1124,11 @@ export function suspiciousPulls(plan, stamps) {
 // 接上」的同步完全可接受；而打嗝就此完全安靜。門檻要大於實測到的最長打嗝（3 輪）。
 export const ABORT_QUIET_ROUNDS = 4;
 export function shouldNotifyAbort(streak) { return (streak || 0) >= ABORT_QUIET_ROUNDS; }
+
+// Code.gs 就在同一個 checkout 裡（自架軌用 node:vm 載入的就是它）。
+function readCodeGsSafe(cwd) {
+  try { return fs.readFileSync(path.join(cwd, 'Code.gs'), 'utf8'); } catch (e) { return ''; }
+}
 
 function alertStatePath(dataDir) { return path.join(dataDir, 'sync-alert-state.json'); }
 function readAlertState(dataDir) {

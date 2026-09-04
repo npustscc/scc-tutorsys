@@ -194,3 +194,50 @@ test('🔒 白名單那列是大寫、刪除送小寫 → 要刪到它，不可�
   assert.equal(rows.length, 1, '不可以多長出一列');
   assert.equal(rows[0].deleted, true, '活的那一列要真的變成墓碑');
 });
+
+// ── 兩份「他還有身分嗎」的政策必須等價 ───────────────────────────────────────
+// 這條規則活在兩個地方：Code.gs 的 stillHasListIdentity_（doPost 那條路）與
+// sync-with-gas.mjs 的 stillHasListIdentity（同步把對面的刪除落地到本機那條路）。
+// 兩邊不一樣的那一天，後果是「一邊收了帳號、一邊沒收」，或更糟——把破窗帳號收掉。
+// 所以這裡不比對程式碼，直接**餵同一組輸入給兩邊，答案必須一樣**。
+const SYNC = require('node:module').createRequire(__filename)('../server/scripts/sync-with-gas.mjs');
+
+test('🔒 Code.gs 與同步腳本的「他還有身分嗎」給出同樣的答案', () => {
+  const S = load(['stillHasListIdentity_'], { BOOTSTRAP_ADMINS: ['boot@x.com'] });
+  const A = (e, over) => Object.assign({ email: e }, over || {});
+  const cases = [
+    [{}, 'a@x.com'],
+    [{ deptAssistants: [A('a@x.com')] }, 'a@x.com'],
+    [{ deptAssistants: [A('a@x.com', { deleted: true })] }, 'a@x.com'],
+    [{ safetyOfficers: [A('a@x.com')] }, 'a@x.com'],
+    [{ safetyOfficers: [A('a@x.com', { deleted: true })] }, 'a@x.com'],
+    [{ staffLeads: [A('a@x.com')] }, 'a@x.com'],
+    [{ staffAssistants: [A('a@x.com')] }, 'a@x.com'],
+    [{ users: { 'a@x.com': { role: 'admin' } } }, 'a@x.com'],
+    [{ users: { 'a@x.com': { role: 'admin', disabled: true } } }, 'a@x.com'],
+    [{ users: { 'A@X.com': { role: 'admin' } } }, 'a@x.com'],
+    [{ deptAssistants: [A('A@X.com')] }, 'a@x.com'],
+    [{}, 'boot@x.com'],
+    [{ deptAssistants: [A('a@x.com')] }, 'b@x.com'],
+    [{ deptAssistants: [], safetyOfficers: [], staffLeads: [], users: {} }, 'a@x.com'],
+  ];
+  cases.forEach(function ([cfg, email]) {
+    const fromGs = S.stillHasListIdentity_(cfg, email);
+    const fromSync = SYNC.stillHasListIdentity(cfg, email, ['boot@x.com']);
+    assert.equal(fromSync, fromGs,
+      '兩邊不一致：' + JSON.stringify(cfg) + ' / ' + email + ' → Code.gs=' + fromGs + ' sync=' + fromSync);
+  });
+});
+
+test('🔒 讀不到 Code.gs 的 BOOTSTRAP_ADMINS → 回 null（呼叫端據此一個帳號都不動）', () => {
+  assert.equal(SYNC.readBootstrapAdmins(''), null);
+  assert.equal(SYNC.readBootstrapAdmins('const SOMETHING_ELSE = [];'), null);
+  assert.equal(SYNC.readBootstrapAdmins('const BOOTSTRAP_ADMINS = [];'), null, '空陣列也要當成讀不到');
+});
+
+test('BOOTSTRAP_ADMINS 從真的 Code.gs 讀得出來，且含破窗帳號', () => {
+  const src = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'Code.gs'), 'utf8');
+  const admins = SYNC.readBootstrapAdmins(src);
+  assert.ok(Array.isArray(admins) && admins.length >= 1, '解析不出來就等於這道保護不存在');
+  assert.ok(admins.every((e) => /@/.test(e)), '解析出來的必須是 email');
+});
