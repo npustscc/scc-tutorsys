@@ -6,7 +6,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert');
-const { planSync, projectClass, planListSync, remoteSanity, suspiciousPulls, deletionCap, resolveByTimestamp, confirmRemoteDeletes, escalation, shouldNotifyAbort, ABORT_QUIET_ROUNDS, loginLooksHiccup, listStamp, listDeletionCap, missingPushRows, acceptListPull } = require('node:module')
+const { planSync, projectClass, planListSync, remoteSanity, suspiciousPulls, deletionCap, resolveByTimestamp, confirmRemoteDeletes, escalation, shouldNotifyAbort, ABORT_QUIET_ROUNDS, loginLooksHiccup, listStamp, listDeletionCap, missingPushRows, acceptListPull, listReadSane } = require('node:module')
   .createRequire(__filename)('../server/scripts/sync-with-gas.mjs');
 
 const C = (name, ext) => ({ name: name, displayName: name, deptId: 'D', systemId: null,
@@ -687,4 +687,37 @@ test('真的有內容的覆蓋照常接受（守門不可以把正常同步一�
 test('🔒 本機空的時候不擋（否則第一次建立永遠拉不下來）', () => {
   assert.equal(acceptListPull(undefined, [{ email: 'b@x' }]), true);
   assert.equal(acceptListPull(null, []), true);
+});
+
+// ── 名單讀取的合理性守門（2026-09-10 的自我維持迴圈）─────────────────────────
+// 沒有它：一般版回報 deptAssistants 是空的（一次壞讀取就夠）→ missingPushRows 把本機
+// 全部 38 筆判成「對面缺這一筆」→ 一趟 syncPutConfigLists 送出 38 次連續的
+// read-modify-write → 其中一次的底是舊版本 → config.json 被抹掉（含只拉不推的
+// staffLeads）→ 下一輪又讀到空、再推 38 筆。五天累積 730 筆，弄掉了主責名單。
+test('🔒 一般版回報名單 0 筆而本機有內容 → 整段中止（不可以拿它去推幾十筆寫入）', () => {
+  const r = listReadSane(38, 0);
+  assert.equal(r.ok, false);
+  assert.equal(r.kind, 'list-zero');
+});
+
+test('🔒 一般版只回報一半以下 → 也中止（殘缺讀取跟空讀一樣危險）', () => {
+  assert.equal(listReadSane(38, 10).ok, false);
+  assert.equal(listReadSane(38, 18).ok, false);
+});
+
+test('正常波動不擋（守門不可以把日常同步一起擋掉）', () => {
+  assert.equal(listReadSane(38, 38).ok, true);
+  assert.equal(listReadSane(38, 37).ok, true);
+  assert.equal(listReadSane(38, 19).ok, true, '剛好一半要放行，門檻是「少於一半」');
+});
+
+test('🔒 本機自己是空的 → 不擋（第一次建立時沒有基準可比，擋了就永遠拉不下來）', () => {
+  assert.equal(listReadSane(0, 0).ok, true);
+  assert.equal(listReadSane(0, 38).ok, true);
+});
+
+test('🔒 中止的種類是穩定字串（通知去重要用它，不能用帶數字的理由）', () => {
+  assert.equal(listReadSane(38, 0).kind, listReadSane(20, 0).kind);
+  assert.notEqual(listReadSane(38, 0).kind, listReadSane(38, 10).kind);
+  assert.notEqual(listReadSane(38, 10).reason, listReadSane(20, 5).reason, '理由本來就該講出實際筆數');
 });

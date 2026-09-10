@@ -239,6 +239,29 @@ export function readBootstrapAdmins(codeGsText) {
   return out.length ? out : null;
 }
 
+// 名單的合理性守門。**跟 remoteSanity 同一條規則，只是守的是名單而不是班級。**
+//
+// 沒有它的後果（2026-09-10 實測到的自我維持迴圈）：一般版回報 deptAssistants 是空的
+// （一次壞的讀取就夠），missingPushRows 就把本機全部 38 筆都判成「對面缺這一筆」，
+// 於是一趟 syncPutConfigLists 送出 **38 次連續的 read-modify-write**。那 38 次寫入裡只要
+// 有一次的底是比較舊的版本，config.json 的其他部分（例如只拉不推的 staffLeads）就被抹掉，
+// 而下一輪又會讀到空、再推 38 筆——五天累積了 730 筆，把學諮中心主責名單弄掉了。
+//
+// 所以：一般版回報的名單「空的、或比本機少了一大半」時，**整段名單同步中止**——不拉也不推。
+// 風險不對稱：少同步一輪，代價是晚 5 分鐘；拿一份殘缺的讀取去推 38 筆寫入，代價是資料損毀。
+export function listReadSane(localCount, remoteCount, opts) {
+  const minRatio = (opts && opts.minRatio) || 0.5;
+  if (!(localCount > 0)) return { ok: true };           // 本機自己是空的 → 沒有基準可比
+  if (!(remoteCount > 0)) {
+    return { ok: false, kind: 'list-zero', reason: '一般版回報名單 0 筆（本機有 ' + localCount + ' 筆）' };
+  }
+  if (remoteCount < Math.floor(localCount * minRatio)) {
+    return { ok: false, kind: 'list-shrink',
+      reason: '一般版只回報 ' + remoteCount + ' 筆名單，本機有 ' + localCount + ' 筆（少了一半以上）' };
+  }
+  return { ok: true };
+}
+
 // 「只拉不推」的那三份（users／staffLeads／staffAssistants）要不要接受這次覆蓋。
 //
 // **非空 → 空，一律不接受。** 這三份只拉不推，所以本機這一份被蓋掉之後**沒有任何管道
@@ -664,6 +687,7 @@ async function main() {
   const listDeletes = [];            // 已傳播的刪除 → 要讓人知道（刪除是破壞性動作）
   const listRestores = [];           // 已傳播的復原 → 這是「重新給出授權」，一樣要讓人知道
   const listWipeBlocked = [];        // 擋下的「非空→空」覆蓋 → 一定要寄信（見 acceptListPull）
+  const listReadAborted = [];        // 名單讀取不合理而整段中止 → 一定要寄信（見 listReadSane）
   let listMassDeleteBlocked = 0;     // 一輪要刪太多被擋下的筆數
   try {
     const remoteLists = (await call({
@@ -672,6 +696,20 @@ async function main() {
     const cfgPath = path.join(storeDir, 'config.json');
     const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
     const cnt = (v) => Array.isArray(v) ? v.filter((x) => x && !x.deleted).length : Object.keys(v || {}).length;
+
+    // 合理性守門：一般版回報的名單不可信時，**整段名單同步中止**（見 listReadSane）。
+    // 這一段刻意放在任何讀寫之前——後面的拉、推、刪除傳播全部建立在這份回覆誠實的前提上。
+    for (const k of ['deptAssistants', 'safetyOfficers']) {
+      const sane = listReadSane(cnt(cfg[k]), cnt(remoteLists[k]));
+      if (!sane.ok) {
+        listReadAborted.push(k + '：' + sane.reason);
+        console.log('  ⛔ 名單 ' + k + '：' + sane.reason +
+          '。**整段名單同步中止**（不拉也不推）——拿殘缺的讀取去推幾十筆寫入會把一般版的' +
+          ' config.json 弄壞（2026-09-10 就是這樣弄掉了學諮中心主責名單）。');
+        throw new Error('名單讀取不合理，這一輪不動名單');
+      }
+    }
+
     const pulledLists = [];
     for (const k of ['users', 'staffLeads', 'staffAssistants']) {
       const before = JSON.stringify(cfg[k] || (k === 'users' ? {} : []));
@@ -901,7 +939,8 @@ async function main() {
     }
   } catch (e) {
     // 名單同步失敗不該讓班級同步的結果報廢（一般版還沒部署新版時就會走到這裡）。
-    console.log('  ⚠️ 名單同步略過：' + e.message);
+    // 上面那道合理性守門也走這條路出來，它已經自己印過原因了，不要再蓋一層「略過」。
+    if (!listReadAborted.length) console.log('  ⚠️ 名單同步略過：' + e.message);
   }
 
   // 大量刪除的安全網。刪除現在會**雙向傳播**，所以一個 bug、或一次只讀到一部分的
@@ -1106,6 +1145,7 @@ async function main() {
     listRestores: apply ? listRestores : [],
     listMassDeleteBlocked: listMassDeleteBlocked,
     listWipeBlocked: listWipeBlocked,
+    listReadAborted: listReadAborted,
   });
   if (plan.conflict.length) process.exitCode = 2;
 }
@@ -1183,7 +1223,7 @@ function writeAlertState(dataDir, patch) {
 async function notifyIfChanged({ dataDir, env, cwd, conflicts, pushFailed, overwritten, pulled, aborted,
                                  abortKey, abortedRounds, deletedRemote, deletedLocal, massDeleteBlocked,
                                  listConflicts, listDeletes, listRestores, listMassDeleteBlocked,
-                                 listWipeBlocked }) {
+                                 listWipeBlocked, listReadAborted }) {
   overwritten = overwritten || [];
   pulled = pulled || [];
   aborted = aborted || '';
@@ -1195,6 +1235,7 @@ async function notifyIfChanged({ dataDir, env, cwd, conflicts, pushFailed, overw
   listRestores = listRestores || [];
   listMassDeleteBlocked = listMassDeleteBlocked || 0;
   listWipeBlocked = listWipeBlocked || [];
+  listReadAborted = listReadAborted || [];
   const signature = JSON.stringify({
     c: conflicts.slice().sort(), f: pushFailed.slice().sort(),
     o: overwritten.map(function (x) { return x.id + '@' + (x.at || ''); }).sort(),
@@ -1203,14 +1244,14 @@ async function notifyIfChanged({ dataDir, env, cwd, conflicts, pushFailed, overw
     dr: deletedRemote.slice().sort(), dl: deletedLocal.slice().sort(), md: massDeleteBlocked,
     lc: listConflicts.slice().sort(), ld: listDeletes.slice().sort(),
     lr: listRestores.slice().sort(), lmd: listMassDeleteBlocked,
-    lw: listWipeBlocked.slice().sort(),
+    lw: listWipeBlocked.slice().sort(), lra: listReadAborted.slice().sort(),
   });
   const st = readAlertState(dataDir);
   const last = st.signature || '';
   const clean = !conflicts.length && !pushFailed.length && !overwritten.length && !pulled.length && !aborted
     && !deletedRemote.length && !deletedLocal.length && !massDeleteBlocked
     && !listConflicts.length && !listDeletes.length && !listRestores.length && !listMassDeleteBlocked
-    && !listWipeBlocked.length;
+    && !listWipeBlocked.length && !listReadAborted.length;
   const now = Date.now();
   const same = signature === last;
   const since = same && st.since ? st.since : new Date(now).toISOString();
@@ -1283,6 +1324,13 @@ async function notifyIfChanged({ dataDir, env, cwd, conflicts, pushFailed, overw
             '請確認這是預期的：\n  ' + listRestores.join('\n  ') +
             '\n\n如果不該復原，到後台把它刪掉（兩邊任一邊都可以，下一輪會傳過去）。'
           : '',
+        listReadAborted.length
+          ? '\n【名單同步整段中止】一般版回報的名單不可信，所以這一輪**名單完全沒有動**' +
+            '（不拉也不推；班級同步照常）：\n  ' + listReadAborted.join('\n  ') +
+            '\n\n為什麼不推：拿一份殘缺的讀取去推幾十筆寫入，會把一般版的 config.json 弄壞' +
+            '——2026-09-10 就是這樣把學諮中心主責名單抹掉的。\n' +
+            '一般版恢復正常後下一輪會自己接上；若持續出現，請看 journalctl -u scc-tutor-sync。'
+          : '',
         listWipeBlocked.length
           ? '\n【已擋下「名單被清空」】一般版回報這幾份名單是空的，而快速版這邊還有內容，' +
             '所以**沒有接受這次覆蓋**：\n  ' + listWipeBlocked.join('\n  ') +
@@ -1328,6 +1376,7 @@ async function notifyIfChanged({ dataDir, env, cwd, conflicts, pushFailed, overw
          listRestores.length ? '名單復原 ' + listRestores.length : '',
          listMassDeleteBlocked ? '擋下名單大量刪除' : '',
          listWipeBlocked.length ? '擋下名單被清空' : '',
+         listReadAborted.length ? '名單同步中止' : '',
          pushFailed.length ? '推送失敗 ' + pushFailed.length : '']
           .filter(Boolean).join('、') + '）',
       body: lines.filter(function (x) { return x !== ''; }).join('\n'),
