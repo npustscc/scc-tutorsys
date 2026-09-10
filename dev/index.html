@@ -927,6 +927,13 @@ async function handleCredentialResponse(response) {
     // 使用者先看到一個誤導的「憑證簽發失敗」toast，再看到真正的原因。就停在這裡說明。
     if (e && e.accessRestricted) {
       gIdToken = null;
+      // **被閘門拒絕的人不可以留下「上次登入的人」。** LS_USER_KEY 是在打 sessionStart
+      // 之前就寫下去的（那時只知道 Google 認證過了，還不知道授權過不過），所以授權被拒
+      // 之後那筆會留在瀏覽器裡 → 下一次開頁面就被當成「昨天登入過」而走進自動重登那條路。
+      // 2026-09-10 兩位學諮中心同仁就是這樣：角色不在允許名單裡，第一次被正確地擋下，
+      // 但從第二次起看到的是一層永遠不會結束的「驗證身分中…」，而真正的原因被蓋住了。
+      currentUser = null;
+      try { localStorage.removeItem(LS_USER_KEY); } catch (e2) {}
       if (refreshResolve) { const r = refreshResolve; refreshResolve = null; refreshPromise = null; r(false); }
       showLoginError(e.message);
       return;

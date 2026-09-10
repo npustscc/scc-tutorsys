@@ -59,8 +59,15 @@ function makeUpsertSandbox(deptAssistants, extraConfig, accounts) {
     'localAccounts.json': accounts || {},
   };
   const S = load(['upsertDeptAssistantCore_', 'applyUpsertDeleteFields_',
-    'cleanupLocalAccountIfOrphan_', 'stillHasListIdentity_'], {
+    'cleanupLocalAccountIfOrphan_', 'stillHasListIdentity_', 'readConfigForWrite_'], {
     BOOTSTRAP_ADMINS: ['boot@x.com'],
+    // 寫入路徑改用 readConfigForWrite_（讀失敗會 throw，不吞錯）——這裡要忠實模擬：
+    // 讀不到就丟例外，而不是回一個空殼。
+    readJson_: function (arg) {
+      const path = (arg && arg.path) || arg;
+      if (store[path] === undefined) throw new Error('讀不到 ' + path);
+      return store[path];
+    },
     withLock_: function (fn) { return fn(); },
     readJsonSafe_: function (p, ctx, dflt) { return store[p] !== undefined ? store[p] : dflt; },
     writeJsonPath_: function (p, v) { store[p] = v; },
@@ -240,4 +247,52 @@ test('BOOTSTRAP_ADMINS 從真的 Code.gs 讀得出來，且含破窗帳號', () 
   const admins = SYNC.readBootstrapAdmins(src);
   assert.ok(Array.isArray(admins) && admins.length >= 1, '解析不出來就等於這道保護不存在');
   assert.ok(admins.every((e) => /@/.test(e)), '解析出來的必須是 email');
+});
+
+// ── 要「整份寫回」的讀取不可以吞錯（2026-09-10 資料損毀）─────────────────────────
+// readJsonSafe_ 吞掉任何例外並回傳 fallback。用在唯讀路徑是對的；用在
+// read-modify-write 就是災難：讀取失敗 → 回一個空殼 → 塞進要改的那一列 → 整份寫回
+// → config.json 裡其他所有東西被抹掉。實際災情：staffLeads 被 730 筆
+// adminUpsertDeptAssistant 裡讀取失敗的那幾筆抹掉，兩位學諮中心主責完全登不進系統，
+// 而稽核裡沒有任何一筆跟 staffLeads 有關的動作——兇手不在稽核裡。
+function makeCfgReader(readImpl) {
+  return load(['readConfigForWrite_'], { readJson_: readImpl });
+}
+const GOOD = { deptAssistants: [{ email: 'a@x.com' }], staffLeads: [{ email: 'b@x.com' }], settings: {} };
+
+test('🔒 讀取失敗 → 丟例外（呼叫端在 withLock_ 裡，等於這一次不寫入）', () => {
+  const S = makeCfgReader(() => { throw new Error('Drive 讀取失敗'); });
+  assert.throws(() => S.readConfigForWrite_({}), /Drive 讀取失敗/);
+});
+
+test('🔒 讀到空殼（沒有任何已知的鍵）→ 拒絕，不可以拿它當底寫回去', () => {
+  for (const shell of [{}, { users: {} }.constructor === Object ? {} : {}, { foo: 1 }]) {
+    const S = makeCfgReader(() => shell);
+    assert.throws(() => S.readConfigForWrite_({}), /空殼/, '空殼要被擋下：' + JSON.stringify(shell));
+  }
+});
+
+test('🔒 readJsonSafe_ 的那個 fallback 形狀正是要擋的東西', () => {
+  // { users:{}, settings:{} } 有 settings，所以它**不是**空殼——但真正致命的是
+  // readJson_ 丟例外時 readJsonSafe_ 會回傳它。上面第一條測的就是那個：現在會丟出來。
+  const S = makeCfgReader(() => ({ users: {}, settings: {} }));
+  assert.doesNotThrow(() => S.readConfigForWrite_({}),
+    '這個形狀本身是合法的（真的空系統長這樣），擋的是「讀失敗」而不是「內容空」');
+});
+
+test('讀到不是物件（null／陣列／字串）→ 拒絕', () => {
+  for (const bad of [null, [], 'x', 0]) {
+    const S = makeCfgReader(() => bad);
+    assert.throws(() => S.readConfigForWrite_({}), /不是物件|空殼/, '要擋下：' + JSON.stringify(bad));
+  }
+});
+
+test('正常的 config.json → 原樣回傳', () => {
+  const S = makeCfgReader(() => GOOD);
+  assert.deepEqual(S.readConfigForWrite_({}), GOOD);
+});
+
+test('🔒 只有 staffLeads（deptAssistants 還沒建立）也算正常，不可以擋下來', () => {
+  const S = makeCfgReader(() => ({ staffLeads: [{ email: 'b@x.com' }] }));
+  assert.doesNotThrow(() => S.readConfigForWrite_({}));
 });

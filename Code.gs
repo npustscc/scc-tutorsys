@@ -634,6 +634,55 @@ function maintenanceStatus() {
   return out;
 }
 
+// 復原「只拉不推」的那三份名單（users／staffLeads／staffAssistants）。
+//
+// **為什麼需要一支手動的：** 這三份刻意不在 SYNC_WRITABLE_LISTS_ 裡（staffLead 命中時
+// resolveRoles_ 會同時給 isAdmin，開放同步寫入等於留下「憑一組存在 .env 的密碼把自己
+// 變成管理員」這條路）。所以它們被弄掉之後，同步救不回來，後台也救不回來——因為入口
+// 固定走快速版，在後台按的每一下都寫進快速版，碰不到一般版這一份。
+//
+// 2026-09-10 就撞上了：一般版的 config.json 被 read-modify-write 撞上讀取失敗而整份抹掉
+// （已由 readConfigForWrite_ 修掉根因），兩位學諮中心主責的授權消失且無管道復原。
+//
+// 用法（在 Apps Script 編輯器裡執行，執行身分必須是 BOOTSTRAP_ADMINS 之一）：
+//   maintenanceSetConfigList('staffLeads', '[{"email":"a@x.com","name":"某某","disabled":false,"deleted":false}]')
+// 傳 null／空字串＝只印出目前的內容不寫入（先看一眼再決定）。
+function maintenanceSetConfigList(key, json) {
+  const who = requireMaintenanceOwner_();
+  const ALLOWED = ['users', 'staffLeads', 'staffAssistants'];
+  if (ALLOWED.indexOf(key) === -1) throw new Error('key 只能是：' + ALLOWED.join(' / '));
+  const ctx = { root: ROOT_FOLDER_ID };
+  if (json === null || json === undefined || json === '') {
+    const cur = readJsonSafe_('config.json', ctx, {})[key];
+    const out = '目前 ' + key + ' = ' + JSON.stringify(cur);
+    Logger.log(out);
+    return out;
+  }
+  const val = JSON.parse(json);
+  const isUsers = key === 'users';
+  if (isUsers) {
+    if (!val || typeof val !== 'object' || Array.isArray(val)) throw new Error('users 必須是物件');
+  } else {
+    if (!Array.isArray(val)) throw new Error(key + ' 必須是陣列');
+    val.forEach(function (x) {
+      if (!x || !x.email) throw new Error(key + ' 的每一列都必須有 email');
+    });
+  }
+  const out = withLock_(function () {
+    const config = readConfigForWrite_(ctx);      // 讀失敗就不寫，不要重演同一件事
+    const before = config[key];
+    config[key] = val;
+    writeJsonPath_('config.json', config, ctx);
+    appendAuditLog_(ctx, {
+      action: 'maintenanceSetConfigList', by: who, targetId: key, at: new Date().toISOString(),
+    });
+    return key + '：' + (Array.isArray(before) ? before.length : Object.keys(before || {}).length) +
+      ' 筆 → ' + (Array.isArray(val) ? val.length : Object.keys(val).length) + ' 筆';
+  });
+  Logger.log(out);
+  return out;
+}
+
 // 開關全域登入閘門（見 DEFAULT_ACCESS_ALLOW_ROLES_）。三個參數都可傳 null＝該欄不動。
 //   maintenanceSetAccessPolicy('restricted', null, null)                       關門（預設允許集合）
 //   maintenanceSetAccessPolicy(null, '["admin","staffAssistant","deptAssistant","deptHead"]', null)
@@ -657,7 +706,7 @@ function maintenanceSetAccessPolicy(mode, allowRolesJson, message) {
     roles.forEach(function (r) { if (known.indexOf(r) === -1) throw new Error('未知的角色鍵：' + r); });
   }
   const out = withLock_(function () {
-    const config = readJsonSafe_('config.json', ctx, { users: {}, settings: {} });
+    const config = readConfigForWrite_(ctx);
     if (!config.settings || typeof config.settings !== 'object') config.settings = {};
     if (mode !== null && mode !== undefined) config.settings.accessMode = mode;
     if (roles) config.settings.accessAllowRoles = roles;
@@ -877,7 +926,7 @@ function maintenanceImportFromDriveJson() {
   });
 
   if (Array.isArray(payload.deptAssistants)) {
-    const config = readJsonSafe_('config.json', ctx, { users: {}, settings: {} });
+    const config = readConfigForWrite_(ctx);
     writeJsonPath_('config.json.bak-migrate-' + stamp, config, ctx);
     result.backups.push('config.json.bak-migrate-' + stamp);
     config.deptAssistants = payload.deptAssistants;
@@ -1353,6 +1402,35 @@ function readJson_(params, ctx) {
 
 // 讀不到（檔案不存在或格式錯誤）就回傳 fallback，不拋錯——用於「檔案可能還沒建立」的情境
 // （例如新學期第一次寫 records_<semester>.json、第一次寫 audit_log.json）。
+// ── 要「整份寫回」的讀取，不可以是 safe 的 ─────────────────────────────────────
+//
+// readJsonSafe_ 吞掉**任何**例外並回傳 fallback。用在唯讀路徑上那是對的（讀不到就
+// 當成沒有權限，fail-closed）；但用在 read-modify-write 的那一半就是災難：
+// 一次暫時性的 Drive 讀取失敗 → 回傳 `{ users:{}, settings:{} }` → 程式把要改的那一列
+// 塞進去 → **整份寫回**。那一次寫入就把 config.json 裡其他所有東西抹掉了。
+//
+// 2026-09-10 實測到的災情：09-05 到 09-10 之間 config.json 的 staffLeads 在 0 與 3
+// 之間跳了幾十次、最後停在 0，兩位學諮中心主責因此完全登不進系統。稽核裡**沒有任何一筆**
+// 跟 staffLeads 有關的動作——抹掉它的是 730 筆 adminUpsertDeptAssistant 裡讀取失敗的那幾筆。
+// 只拉不推的那三份（users／staffLeads／staffAssistants）被抹掉之後沒有任何管道救得回來，
+// 而同步會忠實地把「空」複製到另一邊，連最後一份好的資料也蓋掉。
+//
+// 規則跟 remoteSanity 一樣：**回讀不可信時就整輪中止，一個字都不寫。**
+// 呼叫端都在 withLock_ 裡，這裡 throw 就等於這一次不寫入，下一次再來。
+function readConfigForWrite_(ctx) {
+  const config = readJson_({ path: 'config.json' }, ctx);   // 讀失敗直接丟出去，不給 fallback
+  if (!config || typeof config !== 'object' || Array.isArray(config)) {
+    throw new Error('config.json 讀到的不是物件，這一次不寫入（避免整份被覆蓋）');
+  }
+  // 空殼守門：真正的 config.json 一定至少有下面其中一個鍵。什麼都沒有的物件多半是
+  // 上游回了預設值，把它當底寫回去就是把整份資料抹掉。
+  const KNOWN = ['deptAssistants', 'safetyOfficers', 'staffLeads', 'staffAssistants', 'users', 'settings'];
+  if (!KNOWN.some(function (k) { return config[k] !== undefined; })) {
+    throw new Error('config.json 看起來是空殼（沒有任何已知的鍵），這一次不寫入（避免整份被覆蓋）');
+  }
+  return config;
+}
+
 function readJsonSafe_(path, ctx, fallback) {
   try {
     return readJson_({ path: path }, ctx);
@@ -3416,7 +3494,7 @@ function ensureTutorSystemsSeeded_(ctx) {
 function ensureKeywordRulesSeeded_(ctx, config) {
   if (config.keywordRules) return config.keywordRules;
   return withLock_(function () {
-    const fresh = readJsonSafe_('config.json', ctx, { users: {}, settings: {} });
+    const fresh = readConfigForWrite_(ctx);
     if (fresh.keywordRules) return fresh.keywordRules;
     fresh.keywordRules = DEFAULT_KEYWORD_RULES_;
     writeJsonPath_('config.json', fresh, ctx);
@@ -3986,7 +4064,7 @@ function adminUpsertUserAction_(params, ctx, userEmail) {
 
   return withLock_(function () {
     const now = new Date().toISOString();
-    const config = readJsonSafe_('config.json', ctx, { users: {}, settings: {} });
+    const config = readConfigForWrite_(ctx);
     config.users = config.users || {};
     config.users[targetEmail] = applyUpsertDeleteFields_(config.users[targetEmail] || {}, entry, userEmail, now);
     writeJsonPath_('config.json', config, ctx);
@@ -4150,7 +4228,7 @@ function adminUpsertStaffLeadAction_(params, ctx, userEmail) {
 
   return withLock_(function () {
     const now = new Date().toISOString();
-    const config = readJsonSafe_('config.json', ctx, { users: {}, settings: {} });
+    const config = readConfigForWrite_(ctx);
     config.staffLeads = config.staffLeads || [];
     const idx = config.staffLeads.findIndex(function (s) { return s && s.email === entry.email; });
     const merged = applyUpsertDeleteFields_(idx === -1 ? {} : config.staffLeads[idx], entry, userEmail, now);
@@ -4173,7 +4251,7 @@ function adminUpsertStaffAssistantAction_(params, ctx, userEmail) {
 
   return withLock_(function () {
     const now = new Date().toISOString();
-    const config = readJsonSafe_('config.json', ctx, { users: {}, settings: {} });
+    const config = readConfigForWrite_(ctx);
     config.staffAssistants = config.staffAssistants || [];
     const idx = config.staffAssistants.findIndex(function (s) { return s && s.email === entry.email; });
     const merged = applyUpsertDeleteFields_(idx === -1 ? {} : config.staffAssistants[idx], entry, userEmail, now);
@@ -4228,7 +4306,7 @@ function upsertDeptAssistantCore_(params, ctx, userEmail) {
 
   return withLock_(function () {
     const now = new Date().toISOString();
-    const config = readJsonSafe_('config.json', ctx, { users: {}, settings: {} });
+    const config = readConfigForWrite_(ctx);
     const departments = readJsonSafe_('departments.json', ctx, []);
     let next = entry;
     if (!isDelete) {
@@ -4349,7 +4427,7 @@ function adminRenameDeptAssistantAction_(params, ctx, userEmail) {
   requireAdmin_(loadRolesForCtx_(ctx, userEmail));
   return withLock_(function () {
     const now = new Date().toISOString();
-    const config = readJsonSafe_('config.json', ctx, { users: {}, settings: {} });
+    const config = readConfigForWrite_(ctx);
     const plan = planDeptAssistantRename_(config.deptAssistants || [], params.fromEmail, params.toEmail, userEmail, now);
     if (!plan.ok) throw new Error(plan.error);
     config.deptAssistants = plan.deptAssistants;
@@ -4635,7 +4713,7 @@ function adminRestoreDeletedAction_(params, ctx, userEmail) {
   return withLock_(function () {
     const now = new Date().toISOString();
     const classes = readJsonSafe_('classes.json', ctx, []);
-    const config = readJsonSafe_('config.json', ctx, { users: {}, settings: {} });
+    const config = readConfigForWrite_(ctx);
     const plan = planTombstoneRestore_(kind, id, classes, config);
     if (!plan.ok) throw new Error(plan.error);
 
@@ -4776,7 +4854,7 @@ function upsertSafetyOfficerCore_(params, ctx, userEmail) {
 
   return withLock_(function () {
     const now = new Date().toISOString();
-    const config = readJsonSafe_('config.json', ctx, { users: {}, settings: {} });
+    const config = readConfigForWrite_(ctx);
     const next = isDelete ? { email: email, deleted: true } : {
       email: email,
       name: String(entry.name == null ? '' : entry.name).trim().slice(0, 40),
@@ -5349,7 +5427,7 @@ function adminBulkApplyDeptSheetAction_(params, ctx, userEmail) {
   const apply = params.apply === true;
   const force = params.force === true;
 
-  const config = readJsonSafe_('config.json', ctx, { users: {}, settings: {} });
+  const config = readConfigForWrite_(ctx);
   const departments = readJsonSafe_('departments.json', ctx, []);
   const accounts = readJsonSafe_('localAccounts.json', ctx, {});
   const assistants = (config.deptAssistants || []).filter(function (a) { return a && a.deleted !== true; });
@@ -5789,7 +5867,7 @@ function adminSetKeywordRulesAction_(params, ctx, userEmail) {
   if (!patch || typeof patch !== 'object') throw new Error('keywordRules required');
 
   return withLock_(function () {
-    const config = readJsonSafe_('config.json', ctx, { users: {}, settings: {} });
+    const config = readConfigForWrite_(ctx);
     const current = config.keywordRules || DEFAULT_KEYWORD_RULES_;
     const next = {};
     Object.keys(current).forEach(function (key) {

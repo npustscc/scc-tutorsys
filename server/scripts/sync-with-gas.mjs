@@ -239,6 +239,25 @@ export function readBootstrapAdmins(codeGsText) {
   return out.length ? out : null;
 }
 
+// 「只拉不推」的那三份（users／staffLeads／staffAssistants）要不要接受這次覆蓋。
+//
+// **非空 → 空，一律不接受。** 這三份只拉不推，所以本機這一份被蓋掉之後**沒有任何管道
+// 救得回來**（同步永遠不會把它們推上去）。而一般版的 config.json 會因為 read-modify-write
+// 撞上讀取失敗而整份被抹掉（見 Code.gs 的 readConfigForWrite_），於是這一行會忠實地把
+// 「空」複製下來，把最後一份好的資料也一起蓋掉。
+//
+// 2026-09-10 實測：staffLeads 從 09-05 起在 0 與 3 之間跳了幾十次、最後停在 0，
+// 兩位學諮中心主責因此完全登不進系統，而這條路徑**一封信都不會寄**——只有 journal 裡
+// 一行「只拉不推：staffLeads（0）」，跟正常的一行長得一模一樣。
+//
+// 風險不對稱：拒絕一次真的清空，代價是那筆要人再清一次；接受一次假的清空，代價是
+// 授權名單消失而且救不回來。
+export function acceptListPull(localVal, remoteVal) {
+  const size = (v) => Array.isArray(v) ? v.length : (v && typeof v === 'object' ? Object.keys(v).length : 0);
+  if (size(localVal) > 0 && size(remoteVal) === 0) return false;
+  return true;
+}
+
 // 名單列的「最後發生的事」是什麼時候。**已刪除的列要用 deletedAt**——用 updatedAt 會拿
 // 「刪除前最後一次編輯」去跟對面比，於是刪除永遠顯得比對面舊，就永遠推不過去。
 // 班級那條路 2026-08-19 就修好了這件事，名單一直沒跟上，代價是 2026-09-04 的 15 筆
@@ -644,6 +663,7 @@ async function main() {
   const listConflicts = [];          // 兩邊都改過、判不出新舊 → 等人決定
   const listDeletes = [];            // 已傳播的刪除 → 要讓人知道（刪除是破壞性動作）
   const listRestores = [];           // 已傳播的復原 → 這是「重新給出授權」，一樣要讓人知道
+  const listWipeBlocked = [];        // 擋下的「非空→空」覆蓋 → 一定要寄信（見 acceptListPull）
   let listMassDeleteBlocked = 0;     // 一輪要刪太多被擋下的筆數
   try {
     const remoteLists = (await call({
@@ -656,10 +676,16 @@ async function main() {
     for (const k of ['users', 'staffLeads', 'staffAssistants']) {
       const before = JSON.stringify(cfg[k] || (k === 'users' ? {} : []));
       const after = JSON.stringify(remoteLists[k] || (k === 'users' ? {} : []));
-      if (before !== after) {
-        cfg[k] = remoteLists[k];
-        pulledLists.push(k + '（' + cnt(remoteLists[k]) + '）');
+      if (before === after) continue;
+      if (!acceptListPull(cfg[k], remoteLists[k])) {
+        // 見 acceptListPull：非空→空一律不接受，而且**一定要寄信**。
+        listWipeBlocked.push(k + '（本機 ' + cnt(cfg[k]) + ' 筆 → 一般版回報 0 筆，已擋下）');
+        console.log('  ⛔ 名單 ' + k + '：一般版回報 0 筆而本機有 ' + cnt(cfg[k]) +
+          ' 筆，**不接受這次覆蓋**（這三份只拉不推，蓋掉就救不回來）。');
+        continue;
       }
+      cfg[k] = remoteLists[k];
+      pulledLists.push(k + '（' + cnt(remoteLists[k]) + '）');
     }
     if (pulledLists.length) {
       if (apply) {
@@ -1079,6 +1105,7 @@ async function main() {
     listDeletes: apply ? listDeletes : [],
     listRestores: apply ? listRestores : [],
     listMassDeleteBlocked: listMassDeleteBlocked,
+    listWipeBlocked: listWipeBlocked,
   });
   if (plan.conflict.length) process.exitCode = 2;
 }
@@ -1155,7 +1182,8 @@ function writeAlertState(dataDir, patch) {
 // 問題全部排除時另外寄一封「已排除」，讓人知道可以不用再管了（只寄一次）。
 async function notifyIfChanged({ dataDir, env, cwd, conflicts, pushFailed, overwritten, pulled, aborted,
                                  abortKey, abortedRounds, deletedRemote, deletedLocal, massDeleteBlocked,
-                                 listConflicts, listDeletes, listRestores, listMassDeleteBlocked }) {
+                                 listConflicts, listDeletes, listRestores, listMassDeleteBlocked,
+                                 listWipeBlocked }) {
   overwritten = overwritten || [];
   pulled = pulled || [];
   aborted = aborted || '';
@@ -1166,6 +1194,7 @@ async function notifyIfChanged({ dataDir, env, cwd, conflicts, pushFailed, overw
   listDeletes = listDeletes || [];
   listRestores = listRestores || [];
   listMassDeleteBlocked = listMassDeleteBlocked || 0;
+  listWipeBlocked = listWipeBlocked || [];
   const signature = JSON.stringify({
     c: conflicts.slice().sort(), f: pushFailed.slice().sort(),
     o: overwritten.map(function (x) { return x.id + '@' + (x.at || ''); }).sort(),
@@ -1174,12 +1203,14 @@ async function notifyIfChanged({ dataDir, env, cwd, conflicts, pushFailed, overw
     dr: deletedRemote.slice().sort(), dl: deletedLocal.slice().sort(), md: massDeleteBlocked,
     lc: listConflicts.slice().sort(), ld: listDeletes.slice().sort(),
     lr: listRestores.slice().sort(), lmd: listMassDeleteBlocked,
+    lw: listWipeBlocked.slice().sort(),
   });
   const st = readAlertState(dataDir);
   const last = st.signature || '';
   const clean = !conflicts.length && !pushFailed.length && !overwritten.length && !pulled.length && !aborted
     && !deletedRemote.length && !deletedLocal.length && !massDeleteBlocked
-    && !listConflicts.length && !listDeletes.length && !listRestores.length && !listMassDeleteBlocked;
+    && !listConflicts.length && !listDeletes.length && !listRestores.length && !listMassDeleteBlocked
+    && !listWipeBlocked.length;
   const now = Date.now();
   const same = signature === last;
   const since = same && st.since ? st.since : new Date(now).toISOString();
@@ -1252,6 +1283,15 @@ async function notifyIfChanged({ dataDir, env, cwd, conflicts, pushFailed, overw
             '請確認這是預期的：\n  ' + listRestores.join('\n  ') +
             '\n\n如果不該復原，到後台把它刪掉（兩邊任一邊都可以，下一輪會傳過去）。'
           : '',
+        listWipeBlocked.length
+          ? '\n【已擋下「名單被清空」】一般版回報這幾份名單是空的，而快速版這邊還有內容，' +
+            '所以**沒有接受這次覆蓋**：\n  ' + listWipeBlocked.join('\n  ') +
+            '\n\n這三份（管理員／學諮中心主責／學諮中心助理）是**只拉不推**的，' +
+            '本機這一份被蓋掉就沒有任何管道救得回來，所以寧可擋下。\n' +
+            '最常見的原因是一般版的 config.json 被 read-modify-write 撞上讀取失敗而整份抹掉' +
+            '（2026-09-10 就是這樣弄掉了學諮中心主責名單）。請確認一般版那邊的名單還在；' +
+            '如果那真的是有人刻意清空的，請在快速版後台也清一次。'
+          : '',
         listMassDeleteBlocked
           ? '\n【已擋下名單的大量刪除】這一輪要傳播 ' + listMassDeleteBlocked +
             ' 筆名單刪除（系辦助理／校安人員），超過安全上限，**這一批一筆都沒有刪，也沒有推任何東西上去**。\n\n' +
@@ -1287,6 +1327,7 @@ async function notifyIfChanged({ dataDir, env, cwd, conflicts, pushFailed, overw
          listDeletes.length ? '名單刪除 ' + listDeletes.length : '',
          listRestores.length ? '名單復原 ' + listRestores.length : '',
          listMassDeleteBlocked ? '擋下名單大量刪除' : '',
+         listWipeBlocked.length ? '擋下名單被清空' : '',
          pushFailed.length ? '推送失敗 ' + pushFailed.length : '']
           .filter(Boolean).join('、') + '）',
       body: lines.filter(function (x) { return x !== ''; }).join('\n'),

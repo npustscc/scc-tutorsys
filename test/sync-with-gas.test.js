@@ -6,7 +6,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert');
-const { planSync, projectClass, planListSync, remoteSanity, suspiciousPulls, deletionCap, resolveByTimestamp, confirmRemoteDeletes, escalation, shouldNotifyAbort, ABORT_QUIET_ROUNDS, loginLooksHiccup, listStamp, listDeletionCap, missingPushRows } = require('node:module')
+const { planSync, projectClass, planListSync, remoteSanity, suspiciousPulls, deletionCap, resolveByTimestamp, confirmRemoteDeletes, escalation, shouldNotifyAbort, ABORT_QUIET_ROUNDS, loginLooksHiccup, listStamp, listDeletionCap, missingPushRows, acceptListPull } = require('node:module')
   .createRequire(__filename)('../server/scripts/sync-with-gas.mjs');
 
 const C = (name, ext) => ({ name: name, displayName: name, deptId: 'D', systemId: null,
@@ -665,4 +665,26 @@ test('名單的刪除上限：小名單至少 3 筆，大名單隨規模成長',
   assert.equal(listDeletionCap(10), 3);
   assert.equal(listDeletionCap(54), 9);
   assert.ok(listDeletionCap(200) > listDeletionCap(54));
+});
+
+// ── 「只拉不推」的那三份不可以被一次假的空讀清掉 ─────────────────────────────
+// 2026-09-10：一般版的 config.json 被 read-modify-write 撞上讀取失敗而整份抹掉，
+// 同步忠實地把「空」複製下來，兩位學諮中心主責的授權就此消失、而且救不回來
+// （這三份只拉不推，同步永遠不會把它們推上去）。journal 裡只有一行
+// 「只拉不推：staffLeads（0）」，跟正常的那一行長得一模一樣，所以沒有人發現。
+test('🔒 本機有、一般版回報 0 → 不接受這次覆蓋', () => {
+  assert.equal(acceptListPull([{ email: 'a@x' }], []), false);
+  assert.equal(acceptListPull([{ email: 'a@x' }], undefined), false);
+  assert.equal(acceptListPull({ 'a@x': {} }, {}), false, 'users 是物件，也要擋');
+});
+
+test('真的有內容的覆蓋照常接受（守門不可以把正常同步一起擋掉）', () => {
+  assert.equal(acceptListPull([{ email: 'a@x' }], [{ email: 'b@x' }]), true);
+  assert.equal(acceptListPull([], [{ email: 'b@x' }]), true, '本機空、那邊有 → 這就是要拉下來的情況');
+  assert.equal(acceptListPull([], []), true, '兩邊都空 → 沒事');
+});
+
+test('🔒 本機空的時候不擋（否則第一次建立永遠拉不下來）', () => {
+  assert.equal(acceptListPull(undefined, [{ email: 'b@x' }]), true);
+  assert.equal(acceptListPull(null, []), true);
 });
