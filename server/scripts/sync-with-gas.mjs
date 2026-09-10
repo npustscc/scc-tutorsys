@@ -1213,8 +1213,13 @@ export const ABORT_QUIET_ROUNDS = 4;
 // 然後下一輪恢復正常——如果每次都寄信，就是「需要處理」加「已排除」一對一對地來，
 // 那正是今天早上剛修掉的 41 封信的形狀，只是換了個位置。
 //
-// 真的資料沒了會**一直**擋（今早連讀 8 次全部是 0）；讀取雜訊不會。所以連續幾輪才算數。
-export const LIST_GUARD_QUIET_ROUNDS = 3;
+// 門檻取 6（約 30 分鐘）的理由是**實測**，不是估的：一開始設 3，然後在 8 次快速讀取裡
+// 就抓到**連續兩次**回舊版本——那種舊讀取會成群出現（像是某個快取節點在一段時間內
+// 都回舊的），不是獨立事件，所以「連兩次機率 1%」那種算法在這裡是錯的。
+// 而真的資料沒了是**永久**的（今早連讀 8 次全部是 0），晚 30 分鐘知道完全可以接受。
+//
+// ⚠️ 只有「要不要寄信」延後，**守門本身照舊每輪都擋**——資料保護不打折。
+export const LIST_GUARD_QUIET_ROUNDS = 6;
 export function shouldNotifyListGuard(streak) { return (streak || 0) >= LIST_GUARD_QUIET_ROUNDS; }
 export function shouldNotifyAbort(streak) { return (streak || 0) >= ABORT_QUIET_ROUNDS; }
 
