@@ -1122,6 +1122,20 @@ async function main() {
     console.log('  ⚠️ 稽核同步略過：' + e.message);
   }
 
+  // 名單守門的抑制窗。**計數要每輪都更新**（包括恢復正常的那一輪要歸零），
+  // 所以放在 notifyIfChanged 之前、而且不受 apply 以外的條件影響。
+  let listGuardLoud = true;
+  if (apply) {
+    const tripped = listWipeBlocked.length + listReadAborted.length;
+    const streak = tripped ? ((readAlertState(dataDir).listGuardStreak || 0) + 1) : 0;
+    writeAlertState(dataDir, { listGuardStreak: streak });
+    listGuardLoud = tripped ? shouldNotifyListGuard(streak) : true;
+    if (tripped && !listGuardLoud) {
+      console.log('[sync] 名單守門連續觸發 ' + streak + '／' + LIST_GUARD_QUIET_ROUNDS +
+        ' 輪，先不通知（一般版的讀取約十分之一會回舊版本，下一輪多半就正常了）。');
+    }
+  }
+
   await notifyIfChanged({
     dataDir, env, cwd,
     conflicts: plan.conflict,
@@ -1144,8 +1158,9 @@ async function main() {
     listDeletes: apply ? listDeletes : [],
     listRestores: apply ? listRestores : [],
     listMassDeleteBlocked: listMassDeleteBlocked,
-    listWipeBlocked: listWipeBlocked,
-    listReadAborted: listReadAborted,
+    // 名單那兩道守門套抑制窗（見 LIST_GUARD_QUIET_ROUNDS）：讀取雜訊不寄信，真的沒了才寄。
+    listWipeBlocked: listGuardLoud ? listWipeBlocked : [],
+    listReadAborted: listGuardLoud ? listReadAborted : [],
   });
   if (plan.conflict.length) process.exitCode = 2;
 }
@@ -1190,6 +1205,17 @@ export function suspiciousPulls(plan, stamps) {
 // 所以中止要**連續幾輪**才算數。真的掛掉時晚 15–20 分鐘知道，對一個「下一輪會自己
 // 接上」的同步完全可接受；而打嗝就此完全安靜。門檻要大於實測到的最長打嗝（3 輪）。
 export const ABORT_QUIET_ROUNDS = 4;
+
+// 名單那兩道守門（acceptListPull／listReadSane）的抑制窗，理由跟中止那個一模一樣。
+//
+// 2026-09-10 實測：一般版的 syncGetConfigLists **約每十次有一次回舊版本**
+// （內容看起來完全合法，只是少了剛寫進去的東西）。那種讀取會讓守門正確地擋下、
+// 然後下一輪恢復正常——如果每次都寄信，就是「需要處理」加「已排除」一對一對地來，
+// 那正是今天早上剛修掉的 41 封信的形狀，只是換了個位置。
+//
+// 真的資料沒了會**一直**擋（今早連讀 8 次全部是 0）；讀取雜訊不會。所以連續幾輪才算數。
+export const LIST_GUARD_QUIET_ROUNDS = 3;
+export function shouldNotifyListGuard(streak) { return (streak || 0) >= LIST_GUARD_QUIET_ROUNDS; }
 export function shouldNotifyAbort(streak) { return (streak || 0) >= ABORT_QUIET_ROUNDS; }
 
 // Code.gs 就在同一個 checkout 裡（自架軌用 node:vm 載入的就是它）。

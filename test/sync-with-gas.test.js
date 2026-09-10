@@ -6,7 +6,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert');
-const { planSync, projectClass, planListSync, remoteSanity, suspiciousPulls, deletionCap, resolveByTimestamp, confirmRemoteDeletes, escalation, shouldNotifyAbort, ABORT_QUIET_ROUNDS, loginLooksHiccup, listStamp, listDeletionCap, missingPushRows, acceptListPull, listReadSane } = require('node:module')
+const { planSync, projectClass, planListSync, remoteSanity, suspiciousPulls, deletionCap, resolveByTimestamp, confirmRemoteDeletes, escalation, shouldNotifyAbort, ABORT_QUIET_ROUNDS, loginLooksHiccup, listStamp, listDeletionCap, missingPushRows, acceptListPull, listReadSane, shouldNotifyListGuard, LIST_GUARD_QUIET_ROUNDS } = require('node:module')
   .createRequire(__filename)('../server/scripts/sync-with-gas.mjs');
 
 const C = (name, ext) => ({ name: name, displayName: name, deptId: 'D', systemId: null,
@@ -720,4 +720,24 @@ test('🔒 中止的種類是穩定字串（通知去重要用它，不能用帶
   assert.equal(listReadSane(38, 0).kind, listReadSane(20, 0).kind);
   assert.notEqual(listReadSane(38, 0).kind, listReadSane(38, 10).kind);
   assert.notEqual(listReadSane(38, 10).reason, listReadSane(20, 5).reason, '理由本來就該講出實際筆數');
+});
+
+// ── 名單守門也要有抑制窗（同一天學到的教訓，換個位置又出現）─────────────────
+// 2026-09-10 實測：一般版的 syncGetConfigLists 約每十次有一次回舊版本（內容看起來
+// 完全合法、只是少了剛寫進去的東西）。守門會正確地擋下、下一輪恢復——每次都寄信
+// 就是「需要處理」加「已排除」一對一對地來，那正是同一天早上剛修掉的 41 封信。
+test('🔒 守門只觸發一兩輪 → 不通知（那是讀取雜訊）', () => {
+  assert.equal(shouldNotifyListGuard(1), false);
+  assert.equal(shouldNotifyListGuard(2), false);
+  assert.equal(shouldNotifyListGuard(0), false);
+});
+
+test('🔒 連續到門檻才通知（真的沒了會一直擋——今早連讀 8 次全是 0）', () => {
+  assert.equal(shouldNotifyListGuard(LIST_GUARD_QUIET_ROUNDS), true);
+  assert.equal(shouldNotifyListGuard(LIST_GUARD_QUIET_ROUNDS + 20), true);
+});
+
+test('🔒 門檻要撐得過實測的讀取雜訊率（約 1/10，連兩次的機率才 1%）', () => {
+  assert.ok(LIST_GUARD_QUIET_ROUNDS >= 3,
+    '門檻小於 3 的話，十分之一的壞讀取遲早連中兩次，又變成一對一對的信');
 });
