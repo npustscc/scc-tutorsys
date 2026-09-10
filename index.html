@@ -322,8 +322,16 @@ const ROOT_FOLDER_ID  = '1ZwVwWEQ6bUWgS_5WpKP3NF0DTlSca7Ik';
 
 // localStorage 鍵（dev/prod 同源 npustscc.github.io，必須以 ROOT_FOLDER_ID 命名空間隔離，
 // 否則 dev 密鑰簽的 session token 會被 prod 頁面撈去打 prod 後端）
-const LS_USER_KEY    = 'tutor_user_' + ROOT_FOLDER_ID;      // { email, name, picture }
+const LS_USER_KEY    = 'tutor_user_' + ROOT_FOLDER_ID;      // { email, name, picture, authType }
 const LS_SESSION_KEY = 'tutor_session_' + ROOT_FOLDER_ID;   // { token, exp, email, backend }
+
+// google.accounts.id.prompt() 的等待上限。**這個逾時是必需的，不是保險。**
+// initialize 設了 use_fedcm_for_prompt:true，而 FedCM 模式下 Google **不再回報**
+// isNotDisplayed()／isSkippedMoment() 這兩種 moment——所以任何「只在那兩個 moment
+// 裡收場」的程式碼，在現在的瀏覽器上等於永遠不會收場。
+// 2026-09-10 兩位系辦助理就是這樣卡在「驗證身分中…」永遠不會結束（實測 30 秒後
+// 那層 overlay 還蓋著，而他們要用的帳密表單就在底下）。
+const GIS_PROMPT_TIMEOUT_MS = 8000;
 
 // ── 快速版（可切換的第二個後端）─────────────────────────────────────────────────
 // 入口固定是這個 GitHub Pages 網址，**後端在執行期決定**：一般版＝GAS，快速版＝中心自架的
@@ -840,16 +848,48 @@ window.addEventListener('load', async () => {
       clearSession();
       location.href = './login.html';
       return;
+    } else if (storedUser.authType === 'local' ||
+               (!storedUser.authType && !storedUser.picture)) {
+      // 第二個條件是給**舊資料**用的：authType 是 2026-09-10 才加的欄位，在那之前登入過的
+      // 人身上沒有它。退而用 picture 判斷——Google 的 ID token 帶 picture，doLocalLogin
+      // 存的是空字串。
+      //
+      // 猜錯的代價是不對稱的，所以往這一邊猜：把 Google 使用者誤判成帳密使用者，他只是
+      // 要多按一次畫面上的 Google 按鈕；反過來誤判，他要盯著轉圈圈 8 秒才看得到表單。
+      // 帳密登入的人（系辦助理）**不可以被送去 Google 那條路**。
+      //
+      // 這裡原本問的是 isSelfHosted()，而那問的是「我是哪一份 build」不是「這個人怎麼
+      // 登入的」（同一行的註解自己寫著「要問後端看 activeBackend」）。使用者的正式入口是
+      // GitHub Pages，那份 build 的 APPS_SCRIPT_URL 就是 script.google.com，於是
+      // isSelfHosted() 永遠是 false——所有從公開入口進來、session 過期的系辦助理都被丟去
+      // 跑 Google One Tap，而他們根本沒有 Google 帳號可用。2026-09-10 實測：即使快速版
+      // 選上了（activeBackend === 'fast'）也照樣走這一條。
+      //
+      // 他要的帳密表單本來就已經畫在底下了，直接讓他看到它，不要蓋任何東西。
+      clearSession();
+      currentUser = null;
     } else {
       clearSession();
       showLoading('驗證身分中…');
-      google.accounts.id.prompt((n) => {
-        if (n && ((n.isNotDisplayed && n.isNotDisplayed()) || (n.isSkippedMoment && n.isSkippedMoment()))) {
-          hideLoading();
-          try { localStorage.removeItem(LS_USER_KEY); } catch (e) {}
-          currentUser = null;
-        }
-      });
+      // **逾時是必需的**：見 GIS_PROMPT_TIMEOUT_MS 那段——FedCM 下面那兩個 moment
+      // 不會被回報，所以只靠 callback 收場就是永遠不收場。
+      const bail = setTimeout(() => {
+        if (sessionToken) return;          // 這期間已經靜默登入成功了，不要反手把它清掉
+        hideLoading();
+        try { localStorage.removeItem(LS_USER_KEY); } catch (e) {}
+        currentUser = null;
+      }, GIS_PROMPT_TIMEOUT_MS);
+      const giveUp = () => {
+        clearTimeout(bail);
+        hideLoading();
+        try { localStorage.removeItem(LS_USER_KEY); } catch (e) {}
+        currentUser = null;
+      };
+      try {
+        google.accounts.id.prompt((n) => {
+          if (n && ((n.isNotDisplayed && n.isNotDisplayed()) || (n.isSkippedMoment && n.isSkippedMoment()))) giveUp();
+        });
+      } catch (e) { giveUp(); }
     }
   }
 });
@@ -865,7 +905,7 @@ async function handleCredentialResponse(response) {
   const payload = decodeJwt(response.credential);
   if (!payload) { showLoginError('登入憑證解析失敗，請重新整理頁面再試。'); return; }
   const isRefresh = !!bootstrapData && currentUser && currentUser.email === payload.email;
-  currentUser = { email: payload.email, name: payload.name, picture: payload.picture };
+  currentUser = { email: payload.email, name: payload.name, picture: payload.picture, authType: 'google' };
   gIdToken = response.credential;   // 只留記憶體，不再持久化
   try { localStorage.setItem(LS_USER_KEY, JSON.stringify(currentUser)); } catch (e) {}
   hideReloginModal();
@@ -912,9 +952,15 @@ function refreshIdToken() {
     location.href = './login.html';
     return new Promise(function () {});  // 永不 resolve：頁面正在跳轉，呼叫端不該繼續重試
   }
+  // 帳密登入的人在一般版也一樣走不通：relogin modal 掛的是 Google 按鈕，按下去必然失敗
+  // （跟上面自架軌那段註解是同一件事，只是那時只想到自架軌）。給他一條真的走得通的路。
+  if (currentUser && currentUser.authType === 'local') {
+    showReloginModal();
+    return new Promise(function () {});   // 永不 resolve：等使用者按「重新登入」
+  }
   if (refreshPromise) return refreshPromise;
   refreshPromise = new Promise((resolve) => { refreshResolve = resolve; });
-  const timer = setTimeout(() => { if (refreshResolve) showReloginModal(); }, 8000);
+  const timer = setTimeout(() => { if (refreshResolve) showReloginModal(); }, GIS_PROMPT_TIMEOUT_MS);
   try {
     google.accounts.id.prompt((n) => {
       if (n && ((n.isNotDisplayed && n.isNotDisplayed()) || (n.isSkippedMoment && n.isSkippedMoment()))) {
@@ -927,7 +973,28 @@ function refreshIdToken() {
 }
 
 function showReloginModal() {
-  openModal('登入已到期', '<p style="color:var(--color-text-light); font-size:.9rem;">今日登入憑證已到期（每日 00:00 重置），請重新登入以繼續（畫面上的資料不會遺失）。</p><div id="relogin-btn-slot" style="display:flex; justify-content:center; margin-top:10px;"></div>');
+  // 帳密登入的人按 Google 按鈕必然失敗，所以那個按鈕不能給他看。他要的是回登入畫面重打
+  // 帳密——那會重載頁面，所以也**不要**跟他說「畫面上的資料不會遺失」（那句只對 Google
+  // 靜默重登成立）。
+  const isLocal = !!(currentUser && currentUser.authType === 'local');
+  openModal('登入已到期', '<p style="color:var(--color-text-light); font-size:.9rem;">' +
+    (isLocal
+      ? '今日登入憑證已到期（每日 00:00 重置）。請重新輸入校內信箱與密碼登入；<b>尚未儲存的編輯會遺失</b>，若畫面上有剛填好還沒存的資料，請先取消這個視窗、按儲存，再重新登入。'
+      : '今日登入憑證已到期（每日 00:00 重置），請重新登入以繼續（畫面上的資料不會遺失）。') +
+    '</p><div id="relogin-btn-slot" style="display:flex; justify-content:center; margin-top:10px;"></div>');
+  if (isLocal) {
+    const slot = $('relogin-btn-slot');
+    const btn = document.createElement('button');
+    btn.className = 'btn btn-primary';
+    btn.textContent = '重新登入';
+    btn.addEventListener('click', function () {
+      clearSession();
+      try { localStorage.removeItem(LS_USER_KEY); } catch (e) {}
+      location.reload();
+    });
+    slot.appendChild(btn);
+    return;
+  }
   try { google.accounts.id.renderButton($('relogin-btn-slot'), { theme: 'outline', size: 'large', text: 'signin_with', locale: 'zh-TW' }); } catch (e) {}
 }
 function hideReloginModal() {
@@ -982,7 +1049,9 @@ async function proxyCallNoAuth(action, params, retryHttp) {
 async function doLocalLogin(email, password) {
   const res = await proxyCallNoAuth('localLogin', { email: email, password: password });
   if (res && res.error) throw new Error(res.error);
-  currentUser = { email: res.email, name: res.name || res.email, picture: '' };
+  // authType 是給「下次載入 session 已過期」用的：沒有它就分不出這個人是 Google 使用者
+  // 還是帳密使用者，於是一律送去 Google One Tap（2026-09-10 卡死的根因之一）。
+  currentUser = { email: res.email, name: res.name || res.email, picture: '', authType: 'local' };
   try { localStorage.setItem(LS_USER_KEY, JSON.stringify(currentUser)); } catch (e) {}
   saveSession(res.sessionToken, res.exp);
   return res;
