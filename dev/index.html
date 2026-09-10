@@ -229,8 +229,27 @@
   @keyframes spin{to{transform:rotate(360deg);}}
 
   @media (max-width:640px){
-    .app-header{padding:8px 12px;}
-    .app-title{font-size:.95rem;}
+    /* 手機版把 banner 排成兩列：上列＝標題＋使用者操作，下列＝導覽列（整列寬、左右滑）。
+       原本三者擠在同一列，而 .main-nav 只寫了 flex:1（沒有 flex-basis）：
+       .app-title 是 nowrap、.user-box 有三顆按鈕，中間的導覽列就被壓成 **4px 寬**
+       （390px 實機量測，內容需要 84px），兩顆按鈕在那 4px 裡上下疊起來又被切掉，
+       畫面上只剩一條藍色細片（2026-09-10 使用者回報的就是這個）。
+       更難發現的是它不穩定：360px 時 .user-box 剛好換行、導覽列反而拿到 230px 一切正常，
+       所以「換一台手機就好了」——同一個版面在不同寬度下行為完全不同。
+       關鍵修法是 flex-basis:100%（強制自己獨佔一列），不是再去調 gap 或字級。 */
+    .app-header{padding:8px 12px; gap:8px; row-gap:6px;}
+    .app-title{font-size:.95rem; flex:0 0 auto; min-width:0;}
+    .user-box{margin-left:auto; flex:0 0 auto; gap:4px;}
+    .user-box .btn-sm{padding:5px 8px; font-size:.76rem;}
+    .main-nav{
+      order:2;              /* 排到標題與使用者操作之後 */
+      flex:1 0 100%;         /* 獨佔一列 */
+      flex-wrap:nowrap;      /* 不要上下疊，改成左右滑 */
+      overflow-x:auto;
+      scrollbar-width:none;
+    }
+    .main-nav::-webkit-scrollbar{display:none;}
+    .nav-btn{flex:0 0 auto;}
     .page-root{padding:12px;}
     .user-name{display:none;}
     table,thead,tbody,th,td,tr{display:block;}
