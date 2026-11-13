@@ -1,0 +1,55 @@
+---
+name: tutorsys-history-2026-07
+description: scc-tutorsys 2026-07 的逐步施工歷程封存（step 1–5、第二期、session token、第三期、登入事故、首次晉升、friction 修正）。查「當初怎麼做的」才需要讀；現況與待辦看 [[tutorsys-plan-status]]
+metadata:
+  node_type: memory
+  type: project
+---
+
+2026-08-11 從 [[tutorsys-plan-status]] 搬出來的**原文**（一字未改），因為那份每次 recall
+都要吃 25,000 字，而其中八成是已完成的歷程 —— 那屬於 git log 與這裡，不屬於熱路徑。
+
+**耐用的坑已經抽回 [[tutorsys-plan-status]]**，這裡留的是敘事細節與當時的判斷過程。
+
+**Steps 1–3 done (2026-07-06~07, one-liners; detail in git log):** scaffold `52492d8` → dev backend `eaacb10`+security `d28fedb` (15 actions, resolveRoles_, approval state machine dual-tutor any/all, default-deny, withLock_ everywhere, audit log) → frontend SPA `25cebbc` (GIS login/proxyCall both-error-shapes/upload→attachments-first/inbox/stats/admin+SheetJS; all action shapes contract-verified; escapeHtml everywhere).
+
+**Step 4 done (2026-07-07, `197a5ff`):** external resources live & verified. Account for everything: `npust.scc@heartnpust.tw` (clasp + claude.ai Drive MCP both; MCP can create Drive folders directly). Drive roots: prod `scc-tutorsys`, dev `scc-tutorsys-dev`. GAS scriptIds: dev `19cvagWiCvNXJTYLAGk3wAuYZ147g6942Bd6XxgJ5zQpiw3__zkiiCQ5_`, prod `1KDH4HMzRSaGF7hMJGFEN056s7uokLTC839Sxd3l0n1ILoDwbbyohIiJ_` (prod = stub until step 6). GitHub `npustscc/scc-tutorsys` public, master, Pages from branch root. Dev web-app deployment ID `AKfycbypvwRn39uF4vsfSQHdNxCSrPhSEyCw7Sg0s6YUPdHC27OU_g4XCtcQZI7QIAnKhrbdkw` — update via `clasp redeploy <id> -d "..."` (URL stays). Gotchas: `clasp create-script` refuses if ancestor has .clasp.json AND clobbers appsscript.json (git checkout after); BOOTSTRAP_ADMINS = `npust.scc@heartnpust.tw` (`b696b4c`).
+
+**Step 5 dev-verification iterations (2026-07-07):**
+- Round 1 (`a148262`+`c273b28`): seq field removed; dept self-fill chips via new `classResolve`; (grade/section model — superseded by round 3). Fable-caught lesson that persists: name-match on disabled dept/class must fail-closed or retyping the name bypasses admin deactivation.
+- Round 2 verified OK by user. Round 3 implemented (`d1431a4`, dev @4, Pages updated, tests 85/85), Fable full security-diff review clean:
+  - Class model = (deptId, free-text name); dept & class chips both have keyword-search picker (`setupChipPicker`), no-match → create button. className whitelist `^[A-Za-z0-9一-鿿]{1,20}$`.
+  - **Student-typed tutors = `suggestedTutors` only, NEVER `tutors`** (approval authority admin-gated): `normalizeSuggestedTutors_` (2/call, 10/class, name+email whitelists), `sanitizeClassesForViewer_` hides by+email from everyone but admin. Admin 班級 tab: pending-suggestion table + nav badge; promote needs email + <2 tutors, goes through adminUpsertClass.
+  - New `classStats` action: aggregate counts only (no record content), shown as hint line on class selection.
+  - Meeting form: date/topic/主席(default = first official tutor, editable)/紀錄/attendance all required + 6 optional sections `{chairReport, discussion, resolutions, tutorRemarks, extempore, others}`; activity form unchanged `{date, topic, summary, attendance}`.
+  - Excel import cols: 系所/班級/導師1姓名/導師1email/導師2姓名/導師2email; match by (deptId, name).
+
+**Drive API gotcha (2026-07-07):** GAS 用 UrlFetchApp 打 Drive REST v3，背後 GCP 專案須啟用 Drive API（Apps Script 編輯器「服務」＋ Drive API 即自動啟用，效果持久、clasp push 蓋 manifest 也不影響）。dev 專案已由使用者啟用；**step 6 promote 前 prod GAS 專案（`1KDH4HMzRSaG…`）必須做同樣啟用**，否則正式版第一次寫入即噴 `Drive API has not been used in project … or it is disabled`。
+
+**第二期已實作（2026-07-08，`0feff06`，Sonnet 實作＋Fable 全安全 diff 審查）:** tests 140/140 綠、check-env-constants 綠、GitHub 已 push（dev Pages 更新）。Fable 審查修正 4 件:staffLead 關 editLog.by 遮罩（助理身分經編輯軌跡洩漏）、canSetTopics_ 要求助理已綁定（fail-closed）、setTopics history 掛主責名+actualBy、withLock_ 不可重入故 tutorSystems 播種移到鎖外。**卡點:clasp 憑證過期（invalid_rapt），待使用者 `clasp login` 後我來 `cd dev && clasp push` + `clasp redeploy AKfycbypvwRn39uF4vsfSQHdNxCSrPhSEyCw7Sg0s6YUPdHC27OU_g4XCtcQZI7QIAnKhrbdkw`。** 使用者決策:助理綁定一位主責掛名;驗證者可順手修正不重跑;退件一律退導師。範例檔 `forsystems/114-2導師名單上傳範例.xlsx`（370 列，班級名已淨化過白名單，email 待使用者填）。已知次要事項:匯入時應繳份數欄空白會把既有覆寫改回 null（Excel 視為權威）;多筆導生活動只統計第一筆;admin 手動新增班級不自動產 displayName。
+
+**第二期需求（2026-07-08，詳見計畫檔「第二期需求」節）:** 依 `forsystems/114-2 班級、家族會議記錄暨班級業務統計.xlsx`（5 學院分頁、392 列、52 種班級寫法）提出:學院+導師制度實體（各制度應繳份數可調）、班級 displayName 融合規則（四技一A+農園系→四農園一A，admin 可改名/改系所/改學制）＋班級層級應繳覆寫（0=實習免繳）、班會流程改 5 關（上傳→導師→系主任→**主責**→主任，每關可退可編輯）、活動改 3 關（上傳→主責→主任）、新角色 staffLead/staffAssistant（助理動作對外顯示主責名，後台記真實身分）、四類宣導關鍵字自動勾選+人工增刪+關鍵字庫後台、仿 Excel 統計頁（未驗完=尚未驗證、宣導打勾+日期）、導師個人後台（誰繳的/卡哪關）。已產出上傳範例檔 `forsystems/114-2導師名單上傳範例.xlsx`（370 列，含融合顯示名+備註欄標不確定列；家族每導師一班）。開放問題:助理驗證掛哪位主責的名、驗證者編輯的範圍。
+
+**Session token 登入改造（2026-07-08，仿 infosys「每日登入一次」）— 已實作+審查，部署收尾中:** 雲端 ultraplan 產 patch（`forsystems/0001SessionTokeninfosys.patch`；同資料夾另一個 `0001devsessiontokenv141.patch` 是 infosys 的，勿混用），已 `git am` 到分支 `feature/daily-session-token`（commit `2976cd5`，tests 151/151）。Fable 已細讀完整 diff:雙憑證 doPost、HMAC fail-closed、sessionStart 不以舊換新、通知信只寄有角色帳號、localStorage 鍵 `tutor_session_/tutor_user_+ROOT_FOLDER_ID`、四個 tutorsys≠infosys 差異全部正確、無殘留 tokenExp、inline JS 語法過——審查通過未再修改。**2026-07-09 Session 管理強化（`5c884cb`，移植 infosys v146，主會話直接實作）:** token 加 jti/iat + revokedBefore 全裝置註銷（Script Property `SESSION_REVOKED_BEFORE` + CacheService 60s）、sessionStart 收 ip/geo（前端 ipapi.co 3s best-effort）寫 sessions.json（15筆/45天 prune）+通知信帶 IP/位置、新 action sessionLogout/listMySessions（只操作自己帳號）、header「登入紀錄」modal+登出所有裝置、寄信後提示查垃圾郵件夾、補 .badge-pending_staffLead。tests 156/156。dev @7、探測過。無需新 scope/setup。注意:ipapi.co 免費額度 ~1000次/天，超量只是通知信少 IP 欄位，不影響登入。infosys 並沒有「換電腦即失效」的裝置綁定——實際機制=token 存各機 localStorage 天然不互通+登出全裝置註銷，已如實移植。
+
+**2026-07-09 部署完成:** master 已 ff 到 `2976cd5`（使用者以 `!` 指令 merge+push，Pages 已更新）、使用者已在 dev GAS 跑 setupSessionSecret（含 send_mail 重新授權）、dev redeploy @6。後端安全探測 curl 全過:偽 token→Session expired、sessionToken 打 sessionStart→拒、壞 idToken→Unauthorized（curl 打 GAS 技巧:payload 放 query string，body 會在 302 轉址被丟）。**待使用者瀏覽器驗證:** 登入一次→關瀏覽器重開（同日）免登入、有角色帳號收通知信、登出清鍵、跨午夜靜默重登。promote 時:prod GAS 各自跑 setupSessionSecret（密鑰獨立）、prod appsscript.json 同步加 send_mail scope、信件「測試版」改「正式版」。gh CLI 未安裝。
+
+**Next (原 round-3 待驗證，仍有效):** user verifies round 3 in browser (chips search/self-fill → stats hint + tutor chips → suggest tutor → 6-section form submit → admin badge/promote/remove → chair auto-fill). Then remaining e2e: 3-stage approval, reject/resubmit, dual-tutor all, upload whitelist. Then step 6 promotion per CLAUDE.md (Copy-Item + swap both env constants + `check-env-constants.mjs` green before push + clasp push prod + redeploy prod deployment `AKfycbxsMTiA4bzY5m72nyjd2V-wiJ2e-J5374jGbXOze2iKmZRTcUznesS5kWypY_0fGw8`).
+
+**第三期實作完成（2026-07-14，A=a2e30f4/B=3d4ebb1/C=89a6db9/D=ff8e42c/E=2559c55，dev GAS @8 已部署+探測，tests 240/240）。** 全部 Sonnet 同一 agent 連做（SendMessage 續用）+Fable 逐票審 diff。Fable 審查修正 3 件：director 加入 canViewTutorHistory_、統計納入規則收窄（畢業班在學學期仍納入/已刪除排除/停用維持排除）、統計表 label 列由合計檢查+比值 regex 雙重排除。已認可偏差：家族班名=「家族陳美惠」無連字號（班名白名單無 '-'，不放寬資安邊界）、「實習」→override 0+uncertain。**e2e 驗證（2026-07-14，commit 76ea692）**：repo 新增 `verify/` harness（本機 GAS 模擬器跑 dev/Code.gs 本體+Playwright 驅動 dev/index.html，後端自鑄 session token 免登入；`node verify/drive.mjs` 全自動；配方在 `.claude/skills/verify/SKILL.md`，.gitignore 已開 skills 例外）。五流程 24 步全過、console error 0、安全探針全過（竄改 token 拒/assistant 打 admin action 拒/刪除後同名 fail-closed/升級撞名擋/匯入冪等）。**遺留 3 件 friction 待修**：(1) 學院/導師制度表單 ID 欄 required 使「留空自動 slugify」成死碼，新手會卡；(2) 匯入預覽表 1280px 下 11 欄過擠、姓名直排；(3) 畢業班補匯舊學期統計表被 fail-closed 拒（行為正確但要寫進使用說明）。harness 坑：GAS web-safe base64 保留 padding、儲存 seam 只能蓋 function 不能蓋頂層 const。真實 Google 登入/Drive 寫入/通知信寄送三個基礎設施接點仍需人工實測。
+
+**原待使用者瀏覽器驗證清單（e2e harness 已涵蓋大半，剩基礎設施接點）**：A 按鈕回饋/checkbox 對齊、B 七列表刪除鈕+選單過濾、C 班級「歷史」modal+期中更換、D 學期頁「帶入上學期名單」預覽→套用（建 115-1 測試）、E 上傳真實統計表看差異預覽（uncertain 63 列標黃、email 姓名比對）。已知邊緣：家族導師名含「·」會被班名白名單擋（後端逐列回報）、合併分頁 40 列不掛學院、共同指導下方導師列會展開為家族班（預覽可取消勾選）。
+
+**第三期原規劃（分票細節）:** A=按鈕回饋+checkbox 對齊、B=六類實體軟刪除（fail-closed 同停用）、C=class=cohort+tutorHistory+期中更換導師(admin only)、D=換學期帶入（admin 按鈕+預覽逐列可修；年級+1、畢業年級=學制預設+班級覆寫、獸醫四技5年、家族/海青原樣）、E=匯入 v3 兩階段差異預覽+直讀統計表（實測 406 列：系別向下填、合計排除、無班級列=有應開份數→家族導師/無→上一列導師2、email 姓名比對帶入）。四項決議：學制保留+加刪除、帶入=按鈕+預覽、期中更換=admin only、email=姓名比對。統計表解析已用 scratchpad node+xlsx 驗證（forsystems/node_modules 的 xlsx package.json 損壞勿用，scratchpad 另裝）。
+
+**2026-07-14 21:57 登入事故（偵辦中，commit `006d549`，dev @9）:** 使用者真實登入 dev 卡 login：`renderNav` 炸 `roles undefined`（TypeError reading 'tutorOf'）。已系統性排除：①Pages 前端=本機（hash 同）②遠端 GAS HEAD 與版本8內容=本機 dev/Code.gs（`clasp pull --versionNumber 8` hash 同）③真實 Drive 資料（MCP 抓下）餵本機模擬器跑 bootstrap → roles 正常（兩帳號都試）④乾淨 Chrome Playwright 打真後端 POST→302→echo 回應正常 ⑤前端登入區段自 5c884cb 後無改動 ⑥無重複函式定義/無 service worker。關鍵事實：sessions.json 顯示 13:57 UTC 兩次 sessionStart **成功**（12 秒內兩次登入嘗試），唯獨 bootstrap 拿到「success:true、無 error、無 roles」——唯一吻合形狀=doGet 的 `{ok,service}`，即該 POST 疑似在使用者環境（Workspace cookie/多帳號/擴充功能?）被降級成 GET。時間線：17:07 台北匯入成功跑在 @7+舊前端；@8 19:40 上線後第一次真實登入即炸。**已部署診斷**：前端 loadBootstrap 形狀防衛（缺 roles → 錯誤訊息帶實際回應內容）+後端 doGet 回應加 `via:'doGet'`/`hasPayload`。**等使用者重測**：登入錯誤訊息若顯示 `via:"doGet"` 即證實降級；屆時候選解法=doGet 也 dispatch payload（query string 帶 token 有安全取捨，要先討論）。timeline 換算注意：sessions iat 為 UTC。清 CacheService 無關（bootstrap 無快取）。
+
+**2026-07-15：** CLAUDE.md 新增 what now 規則（`8655495`）：可自動驗的直接驗、全綠且無阻擋即推正式；需使用者的列詳細步驟。當日已在 HEAD 重跑：tests 240/240 綠、e2e harness 24 步 0 失敗（僅既知 friction ⚠️：學院 ID 欄 required 使 slugify 死碼）。
+
+**登入事故半結案（2026-07-15）：** 使用者換另一台電腦真實登入 dev 成功進主畫面 → 基礎設施鏈（真 Google 登入/bootstrap/roles）確認可用；問題機＝環境特異（POST→GET 降級假說仍待該機重測，診斷防衛 `006d549` 留在 dev/prod 程式內，錯誤訊息會帶實際回應+`via:"doGet"` 標記）。
+
+**已推正式版（2026-07-15，首次晉升）：** commits `ad39afb`（Copy-Item+雙常數換 prod+appsscript send_mail+測試版→正式版文案）+`a91cb04`（doGet service 標記 (DEV)→(PROD)，推行時漏改——**下次 promote 檢查表要加這項**）。check-env-constants 全綠。prod GAS pushed+`clasp redeploy AKfycbxsMTiA4bzY5m72nyjd2V-wiJ2e-J5374jGbXOze2iKmZRTcUznesS5kWypY_0fGw8` → @3。curl 探測全過：doGet 回 (PROD)/via:doGet、偽 idToken→Unauthorized、dev rootFolderId 打 prod→Unauthorized（fail-closed）。正式版前端 badge 拿掉（dev 保留「測試版」badge 區別）。prod 收尾三件（Drive API/setupSessionSecret/實測登入）**使用者 2026-07-15 已完成並回報 OK——正式版全面上線**。
+
+**3 件 friction 已修＋推正式（2026-07-15，Sonnet 實作+Fable 審+e2e 全綠）：** dev `a3373c5`、prod `8b913e0`（僅前端，GAS 無變動免 clasp）。①學院/導師制度 ID 欄去 required+placeholder（slugify 後備 1890/1952 活化；dept/sem 表單無後備故保留 required）②預覽表 #roster-preview-table min-width:1080+班級/導師欄 nowrap ③匯入頁常駐說明+class disabled 錯誤補救提示（班級頁重新啟用→匯入→再停用；graduatedSemester 不在編輯 payload 不受影響）。harness 升到 29 步（A 正面斷言、E 排版斷言、新 F 流程=畢業班補匯拒絕+提示渲染）。剩餘 TODO：問題機擇日重測 dev 登入（診斷防衛在線上等著）。
+
+**匯入預覽仿 Excel 樣態（2026-07-15 晚，使用者驗收滿意已推正式）：** dev `e98aaa6` → prod `a780b61`＋prod GAS @4（Code.gs 僅同步註解）。學院 tabs＋系所群組標題列＋全欄 inline 可修；rosterRows=單一事實來源（編輯/勾選/diff 全存列物件，切 tab 不掉）；簡稱預填（既有班級帶現行 displayName 防覆蓋自訂、新班用前端複本 fuseClassDisplayNameFront，parity 測試防漂移）；確認匯入跨分頁送出。tests 242/242、e2e 35 步。已知小瑕疵：打字中途命中同名多 email 會殘留 uncertain 標記（極罕見不擋）。**班級 tab 同款介面已實作（dev `c56ec95`，待使用者看截圖點頭才推正式）：** 學院 tabs（依 order、未分學院最後）＋系所收合分組（狀態存模組層級 Set，重繪/切 tab 保留）、編輯仍走 modal。tests 242/242、e2e 44 步（新 C2 流程）。**已知 gap（建議下一票）：admin 手動新增系所的表單沒有學院欄位（openDeptForm 無 collegeId），手動建的系所永遠落「未分學院」；Excel 匯入建的系所才有 collegeId（resolveOrCreateDept_ 會填）。****UI 票驗收慣例：視覺樣態類票要先給使用者看截圖/dev 試用，點頭才推正式。**
