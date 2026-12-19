@@ -51,8 +51,12 @@
 | **快速版**（優先） | coma 上的自架 Node | `tutor.kiauho.com` → `127.0.0.1:8789`（測試版 `tutor-dev.kiauho.com` → :8790） | 快，且是**主要寫入端** |
 | **一般版**（退回） | GAS ＋ Drive | `APPS_SCRIPT_URL`（見下表） | 慢（空載 ~4s），但永遠在 |
 
-**兩邊每 5 分鐘雙向同步**（`scc-tutor-sync.timer` → `server/scripts/sync-with-gas.mjs`，
-三方比對、衝突不自動挑邊、名單與稽核也同步）——細節與地雷見 memory `tutorsys-two-way-sync`。
+**2026-12-19 起一般版（正式）已凍結、雙向同步已停**（link 決定「以快速版為主」）：
+一般版只剩管理員能登入，其他人看到「系統已整併到新版…」提示（`maintenanceFreeze`；
+反悔用 `maintenanceUnfreeze`，由 npust.scc 在 Apps Script 編輯器點執行，會原樣還原）。
+`scc-tutor-sync.timer` 已 `disable --now`——凍結後匯入帳號登不進一般版，別再打開它。
+凍結前最後一次同步（21:28）兩邊 373 班一致；學期（115-1）與企管、機械兩系系主任已從一般版併入。
+之後的異地備份走 `mirror-to-drive`（等共用雲端硬碟憑證）。原本的雙向同步設計見 memory `tutorsys-two-way-sync`。
 
 自架端（coma）的部署：`node scripts/deploy-onprem.mjs dev|prod`（先 `git push` 再跑；
 預設打 coma，服務跑在獨立 unix 使用者 `scc-tutor` 底下、家目錄 `/srv/scc-tutor`）。
