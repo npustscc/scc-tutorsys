@@ -727,6 +727,35 @@ function maintenanceSetAccessPolicy(mode, allowRolesJson, message) {
   return out;
 }
 
+// 凍結這一版：只留管理員能登入，其他人看到一行提示。給「從編輯器下拉選單點執行」用，
+// 所以不帶參數（編輯器沒辦法替函式填參數）。凍結前的設定存進 Script Properties，
+// 要恢復原樣跑 maintenanceUnfreeze()，會原封還原（不是套預設值——原本可能加過角色）。
+const FREEZE_MESSAGE_ = '系統已整併到新版，請重新整理頁面；若仍看到這段文字，請聯絡學生諮商中心';
+const FREEZE_SAVED_KEY_ = 'FREEZE_SAVED_ACCESS';
+function maintenanceFreeze() {
+  requireMaintenanceOwner_();
+  const props = PropertiesService.getScriptProperties();
+  if (!props.getProperty(FREEZE_SAVED_KEY_)) {   // 連按兩次不可以把「凍結中」的設定存成原樣
+    const s = (readJsonSafe_('config.json', { root: ROOT_FOLDER_ID }, { settings: {} }).settings) || {};
+    props.setProperty(FREEZE_SAVED_KEY_, JSON.stringify({
+      accessMode: s.accessMode || null, accessAllowRoles: s.accessAllowRoles || null,
+      accessMessage: (typeof s.accessMessage === 'string') ? s.accessMessage : '',
+    }));
+  }
+  return maintenanceSetAccessPolicy('restricted', '["admin"]', FREEZE_MESSAGE_);
+}
+function maintenanceUnfreeze() {
+  requireMaintenanceOwner_();
+  const props = PropertiesService.getScriptProperties();
+  const raw = props.getProperty(FREEZE_SAVED_KEY_);
+  if (!raw) throw new Error('沒有凍結前的紀錄，不知道要還原成什麼；請手動呼叫 maintenanceSetAccessPolicy');
+  const saved = JSON.parse(raw);
+  const out = maintenanceSetAccessPolicy(saved.accessMode || 'restricted',
+    JSON.stringify(saved.accessAllowRoles || DEFAULT_ACCESS_ALLOW_ROLES_), saved.accessMessage || '');
+  props.deleteProperty(FREEZE_SAVED_KEY_);
+  return out;
+}
+
 // 批次寫入系辦助理白名單。輸入 JSON 陣列字串 [{email,name,ext,deptIds:[]}...]，
 // 走與 adminUpsertDeptAssistant 相同的驗證（deptIds 必須是現存且啟用的系所，錯一個整筆拒絕）。
 function maintenanceUpsertDeptAssistants(json) {
