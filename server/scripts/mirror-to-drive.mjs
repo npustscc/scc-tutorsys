@@ -5,10 +5,9 @@
 // 把一個資料夾共用給「執行這支程式的 Google 帳號」（編輯者），這支程式定時把本機資料
 // 複製進去。擁有者取消共用，複製就停——開關在資料夾擁有者手上。
 //
-// ⚠️ 目標建議是**共用雲端硬碟**（Shared Drive）裡的資料夾：檔案歸那個共用雲端硬碟所有。
-// 若是某人「我的雲端硬碟」裡的資料夾，這支程式上傳的檔案擁有者是**授權帳號**，
-// 資料夾擁有者取消共用後那些檔不會回到他手上，授權帳號被停用時檔案也會跟著不見。
-// 這時 run() 會在紀錄裡印一行警告。
+// ⚠️ 目標**必須**是共用雲端硬碟（Shared Drive）裡的資料夾：檔案歸那個共用雲端硬碟所有。
+// 某人「我的雲端硬碟」裡的資料夾一律拒送（exit 3）：那裡上傳的檔案擁有者是授權帳號，
+// 取消共用後收不回、授權帳號停用時檔案也會跟著不見。
 //
 // 用法（在自架實例目錄下、用跑服務的那個帳號執行，例如 sudo -u scc-tutor）：
 //   node server/scripts/mirror-to-drive.mjs              # 預演：列出會上傳哪些檔，不寫
@@ -193,6 +192,9 @@ export async function checkFolder(token, folderId, expect, api = DEFAULT_API) {
   if (f.mimeType !== 'application/vnd.google-apps.folder') throw new MirrorError('DRIVE_MIRROR_FOLDER_ID 指到的不是資料夾（' + f.mimeType + '）', 3);
   if (f.trashed) throw new MirrorError('目標資料夾在垃圾桶裡，先還原或換一個', 3);
   if (!f.capabilities || f.capabilities.canAddChildren === false) throw new MirrorError('授權帳號在目標資料夾沒有新增檔案的權限（可能只被設成檢視者）', 3);
+  // 2026-12-19 決定：目標一定要是共用雲端硬碟（檔案歸學校）。「我的雲端硬碟」裡的資料夾，上傳的檔案
+  // 會歸授權帳號所有，取消共用收不回、帳號停用檔案就消失，所以直接拒送。
+  if (!f.driveId) throw new MirrorError('目標資料夾不在共用雲端硬碟裡（在某人的「我的雲端硬碟」）：上傳的檔案會歸授權帳號所有，請改用學校的共用雲端硬碟', 3);
   if (expect) {
     const owners = (f.owners || []).map(o => String(o.emailAddress || '').toLowerCase());
     if (f.driveId !== expect && !owners.includes(String(expect).toLowerCase())) {
@@ -313,7 +315,6 @@ export async function run({ dataDir, folderId, expect, creds, doApply, api = DEF
   try {
     const token = await accessToken(creds, api);
     const folder = await checkFolder(token, folderId, expect, api);
-    if (!folder.driveId) log('[mirror] 注意：目標在某人的「我的雲端硬碟」裡，上傳的檔案擁有者是授權帳號；建議改用共用雲端硬碟');
     const remote = await listRemote(token, folderId, api);
     const { files, skipped } = collectFiles(dataDir);
     for (const s of skipped) log('[mirror] 不在白名單、不送：' + s);

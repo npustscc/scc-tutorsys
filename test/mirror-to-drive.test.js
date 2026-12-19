@@ -195,7 +195,7 @@ test('遠端同名兩份、或同名的是 Google 文件：不猜，跳過該檔
   });
 });
 
-test('目標資料夾在垃圾桶、不是資料夾、不能新增、不是預期的那個：exit 3，一個檔都不送', async () => {
+test('目標資料夾在垃圾桶、不是資料夾、不能新增、不在共用雲端硬碟、不是預期的那個：exit 3，一個檔都不送', async () => {
   const { run } = await load();
   const d = mkData({ 'store/classes.json': '[]' });
   const cases = [
@@ -213,11 +213,10 @@ test('目標資料夾在垃圾桶、不是資料夾、不能新增、不是預�
     await run({ dataDir: d, folderId: 'F1', expect: 'D1', creds, doApply: false, api: fd.api, log: quiet });
     await run({ dataDir: d, folderId: 'F1', expect: 'A@school.tw', creds, doApply: false, api: fd.api, log: quiet });
   });
-  const logs = [];
   await withDrive({ folderMeta: { driveId: undefined } }, async fd => {
-    await run({ dataDir: d, folderId: 'F1', creds, doApply: false, api: fd.api, log: m => logs.push(m) });
+    await assert.rejects(run({ dataDir: d, folderId: 'F1', creds, doApply: true, api: fd.api, log: quiet }), e => e.exitCode === 3 && /共用雲端硬碟/.test(e.message));
+    assert.deepStrictEqual(fd.writes, [], '不在共用雲端硬碟就一個檔都不送');
   });
-  assert.ok(logs.some(l => /我的雲端硬碟/.test(l)), '目標不在共用雲端硬碟時要警告');
 });
 
 test('授權被撤銷、資料夾被取消共用：exit 3；權杖伺服器 5xx、限流：可重試的 exit 1 或重試成功', async () => {
