@@ -2,10 +2,10 @@
 // 執行身份：Me（USER_DEPLOYING）；存取：任何擁有 Google 帳戶（ANYONE_ANONYMOUS）
 // ⚠️ 此為測試版專用 GAS，只能存取 dev 資料夾，不可存取正式版資料。
 //
-// 架構比照 scc-infosys 的 Code.gs：doPost dispatcher + verifyIdToken_ + Drive REST API
-// 讀寫 JSON + LockService read-modify-write。與 infosys 的關鍵差異：
-//   - infosys 是「通用 Drive JSON 讀寫代理」（readJson/updateJson/query 等泛用 action，
-//     授權靠單一 isAuthorizedUser_ 允許清單閘）。
+// 架構：doPost dispatcher + verifyIdToken_ + Drive REST API
+// 讀寫 JSON + LockService read-modify-write。設計重點：
+//   - 不做「通用 Drive JSON 讀寫代理」（readJson/updateJson/query 等泛用 action，
+//     授權只靠單一允許清單閘），理由如下。
 //   - 本系統的「學生」角色 = 任何登入的 Google 帳號（免預建名單），沒有預建名單可比對，
 //     因此改成「具名業務 action」（recordSubmit / recordApprove / ...），每個 action 內部
 //     依動態角色解析（resolveRoles_）與紀錄狀態做 default-deny 授權判斷。
@@ -13,8 +13,8 @@
 //     決定「這個人現在准不准進系統」，通過之後才輪到各 action 自己的授權判斷。兩層是獨立的，
 //     閘門放行不代表有權做任何事；閘門的允許集合存在設定檔，不是硬編碼名單。
 //   - 所有寫入 action 一律包在 withLock_（LockService.getScriptLock）內做 read-modify-write，
-//     並在同一個臨界區內 append audit_log.json（比照 infosys casesUpsert_ 的 RMW 模式，
-//     但這裡通用化成每個寫入 action 都套用，而不是只有單一函式）。
+//     並在同一個臨界區內 append audit_log.json（RMW 模式，
+//     每個寫入 action 都套用，而不是只保護單一函式）。
 
 const CLIENT_ID      = '68582831293-fecbka17adht886tm6oh18vrdsdg1hbj.apps.googleusercontent.com';
 const ROOT_FOLDER_ID = '1y4vyMvVoVp-b4-ORLEJEOERDtmNasQVT';  // dev 資料夾
@@ -199,7 +199,7 @@ function doGet(e) {
   });
 }
 
-// ── ID Token 驗證（與 infosys 相同模式）───────────────────────────────────────
+// ── ID Token 驗證───────────────────────────────────────
 
 function verifyIdToken_(idToken) {
   // CacheService 快取：同一 idToken 在 5 分鐘內跳過外部 tokeninfo HTTP 呼叫。
@@ -1182,7 +1182,7 @@ function hourlyRosterSheetSync() {
   return JSON.stringify(res);
 }
 
-// ── 登出即註銷（全部裝置）：以「該帳號的 revokedBefore 時間戳」實作（仿 infosys v146）──
+// ── 登出即註銷（全部裝置）：以「該帳號的 revokedBefore 時間戳」實作──
 // 登出時把 revokedBefore[email] 設為當下秒數；驗證時 iat < revokedBefore 一律拒絕，
 // 等於讓該帳號「登出前簽發的所有 token（不分裝置）」全部失效。存 Script Properties 單一 JSON，
 // 以 CacheService 快取 60 秒（登出時主動清快取→實質即時生效），避免每個請求都讀 Property。
@@ -1239,7 +1239,7 @@ function jsonResp_(data) {
     .setMimeType(ContentService.MimeType.JSON);
 }
 
-// ── Drive API 底層（比照 infosys）─────────────────────────────────────────────
+// ── Drive API 底層─────────────────────────────────────────────
 
 function tok_() { return ScriptApp.getOAuthToken(); }
 
@@ -1354,7 +1354,7 @@ function downloadFileBase64_(params) {
   };
 }
 
-// ── 路徑解析 / JSON 讀寫（比照 infosys resolvePathToId_/readJson_/updateJson_）──
+// ── 路徑解析 / JSON 讀寫（resolvePathToId_/readJson_/updateJson_）──
 
 function resolvePathToId_(path, ctx) {
   const parts = path.split('/');
@@ -1526,8 +1526,7 @@ function requireValidSemester_(semesterId, ctx) {
 }
 
 // ── LockService 寫入保護 + 稽核紀錄 ────────────────────────────────────────────
-// 與 infosys 的差異：infosys 只有 casesUpsert_ 單一函式用 LockService 保護；
-// 本系統把它抽成通用 withLock_ wrapper，套用到「每一個」寫入 action（recordSubmit、
+// 抽成通用 withLock_ wrapper，套用到「每一個」寫入 action（recordSubmit、
 // recordApprove、adminUpsert* 等），確保所有 read-modify-write 都在同一個臨界區內完成，
 // 且 audit_log.json 的 append 與主要資料寫入落在同一個 lock 內（LockService.getScriptLock()
 // 是整個腳本共用的全域鎖，同一個臨界區內可以連續寫兩個檔案而不必再拿一次鎖）。
@@ -3616,7 +3615,7 @@ function sessionStartAction_(params, ctx, userEmail) {
   return { sessionToken: issued.token, exp: issued.exp, email: userEmail, mailSent: mailSent };
 }
 
-// ── 登入紀錄（sessions.json）：供「登入紀錄」顯示與登入通知（仿 infosys v146）──
+// ── 登入紀錄（sessions.json）：供「登入紀錄」顯示與登入通知──
 // 每筆 { jti, email, ua, ip, geo, iat, exp, issuedAtMs, issuedAt }；
 // 寫入時 prune（>45 天丟棄、每人最多留 15 筆），檔案大小有自然上限。
 function sessionsAppendRecord_(rec, ctx) {

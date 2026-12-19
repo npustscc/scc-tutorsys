@@ -329,7 +329,7 @@
 <script>
 // ══════════════════════════════════════════════════════════════════════════════
 // 導師資訊系統（測試版）— 前端 SPA
-// 單檔 vanilla JS，架構比照 scc-infosys 的 GIS 登入 / proxyCall 慣例。
+// 單檔 vanilla JS，GIS 登入 / proxyCall 慣例。
 // 後端 API 定義見 dev/Code.gs（doPost dispatcher），本檔的 proxyCall 呼叫點皆以其
 // 實際參數/回傳形狀為準。
 // ══════════════════════════════════════════════════════════════════════════════
@@ -478,10 +478,10 @@ function showToast(msg, type) {
   setTimeout(() => el.remove(), 4200);
 }
 
-// ── 共用：可拖曳欄寬（移植自 scc-infosys 的 _makeTableResizable，含它踩過的坑）──
-// infosys 把偏好存後端（那邊本來就有 user pref），本系統沒有這個機制，所以存 localStorage：
-// 欄寬純屬個人視覺偏好，為它開一條會寫 config.json 的後端通道不划算，也省掉 infosys
-// 2026-07-09「整檔覆寫互相蓋掉」那類風險。鍵一樣以 ROOT_FOLDER_ID 隔離 dev/prod。
+// ── 共用：可拖曳欄寬（_makeTableResizable，含踩過的坑）──
+// 本系統沒有後端的個人偏好機制，所以存 localStorage：
+// 欄寬純屬個人視覺偏好，為它開一條會寫 config.json 的後端通道不划算，也省掉
+// 「整檔覆寫互相蓋掉」那類風險。鍵一樣以 ROOT_FOLDER_ID 隔離 dev/prod。
 const LS_COLW_KEY = 'tutor_colw_' + ROOT_FOLDER_ID;   // { [prefKey]: { 欄號: 寬度px } }
 
 function colWidthPrefs_() {
@@ -611,7 +611,7 @@ function _makeTableResizable({ table, colPrefix, colNums, prefKey, skipCols = ne
       const col = document.getElementById(colPrefix + n);
       startX = e.pageX;
       // 切成 table-layout:fixed 之前，先把每一欄「現在的自然寬度」寫成明確 width——
-      // 沒寫的話 fixed 會把欄寬重新均分，一拖就整表跳動（infosys 的原始註解）。
+      // 沒寫的話 fixed 會把欄寬重新均分，一拖就整表跳動。
       table.querySelectorAll('thead th[data-col]').forEach(function (hd) {
         const i = parseInt(hd.dataset.col, 10);
         if (skipCols.has(i)) return;

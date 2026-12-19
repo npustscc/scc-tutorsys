@@ -1,6 +1,6 @@
 // 測試載入器：從 dev/Code.gs 就地抽出指定的純函式，在隔離的 vm context 中執行。
 // 完全不修改 dev/Code.gs —— 測試檔讀的是同一份正式碼，改壞邏輯測試就會紅燈。
-// （比照 scc-infosys 的 test/harness.js，差異只在於這裡讀的是 Code.gs 而非 index.html——
+// （這裡讀的是 Code.gs 而非 index.html——
 //  本專案這一輪只實作後端，核章狀態機/角色解析等純函式都活在 Code.gs 裡。）
 //
 // 用法：

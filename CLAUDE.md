@@ -8,7 +8,6 @@
 
 單一 `index.html`，純前端 vanilla JS SPA，後端為 Google Apps Script（`doPost` dispatcher），
 資料庫為 Google Drive 資料夾內的 JSON 檔（Drive REST API 讀寫 + LockService）。
-架構與工作慣例完全比照同單位既有專案 `scc-infosys`（同一人維護，同一套習慣）。
 
 **現在有兩個活的後端，而且它們每 5 分鐘互相同步**（2026-08-18 定案，詳見「部署環境」節）：
 **一般版**＝GAS＋GitHub Pages（對外公開入口）；**快速版**＝coma 上的自架 Node
@@ -116,7 +115,7 @@ Drive 資料夾 ID）。兩個環境專屬常數（`ROOT_FOLDER_ID` 與 `APPS_SC
 `APPS_SCRIPT_URL`，前端的 `ROOT_FOLDER_ID` 原樣保留、後端 `ALLOWED_ROOTS` 白名單照常比對，
 成對帶錯一樣 `Unauthorized rootFolderId` 整版無法登入。
 
-`CLIENT_ID` 沿用 scc-infosys 的 OAuth Client（同源 `npustscc.github.io`，公開值，可安全沿用）：
+`CLIENT_ID`（同源 `npustscc.github.io`，公開值）：
 `68582831293-fecbka17adht886tm6oh18vrdsdg1hbj.apps.googleusercontent.com`。
 
 ## 模型分工與 token 紀律（常設授權，不必每次徵詢）
@@ -178,8 +177,8 @@ curl -sL "<APPS_SCRIPT_URL>"                  # 應回 service:"… (PROD)"
 
 - 2 處是**環境常數**（`ROOT_FOLDER_ID`、`APPS_SCRIPT_URL`），帶錯任一個都會讓正式版整個無法登入
   （**自架軌同樣中招**——前端 `ROOT_FOLDER_ID` 與後端 `ALLOWED_ROOTS` 白名單在自架環境照常成對比對）。
-  這是 scc-infosys 2026-07-03 事故的形狀：只改了其中一個、漏改另一個，正式版打到測試版後端，
-  `Unauthorized rootFolderId` 讓正式版完全無法登入，直到下次 hotfix 才修復。
+  只改了其中一個、漏改另一個，正式版就會打到測試版後端，
+  `Unauthorized rootFolderId` 讓正式版完全無法登入。
 - 另外 11 處是**環境字樣與標記**：`Code.gs` 檔首註記與警語、`ALLOWED_ROOTS` 的 label 與註解、
   `doGet` 的 `(PROD)`/`(DEV)` 診斷標記、登入通知信的 subject 與內文「環境」欄、頁面 `<title>`、
   兩處「測試版」badge、前端檔首註記。2026-07-18 的 `a14d5b7` 就是常數改對、這 11 處被 dev 版

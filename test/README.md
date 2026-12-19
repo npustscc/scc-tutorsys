@@ -4,7 +4,7 @@
 `harness.js` 會就地從 `dev/Code.gs` 抽出指定函式，在隔離的 vm context 執行——測試讀的是同一份
 正式碼，改壞邏輯即紅燈。
 
-（與 scc-infosys 的 `test/harness.js` 差異：這裡讀的是 `dev/Code.gs` 而非 `dev/index.html`——
+（這裡讀的是 `dev/Code.gs` 而非 `dev/index.html`——
 本專案這一輪只實作後端，核章狀態機/角色解析/白名單判斷等純函式都寫在 Code.gs 裡。）
 
 ## 執行

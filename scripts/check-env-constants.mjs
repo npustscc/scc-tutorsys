@@ -4,7 +4,7 @@
 //
 // 為什麼需要它：promote 時用 Copy-Item dev→prod 會把 dev 的環境專屬常數一起帶進正式版，
 // 兩者必須成對改回 prod 值，缺一都會讓正式版完全無法登入（rootFolderId 不在白名單）。
-// 這是 scc-infosys 2026-07-03 事故的教訓：人工比對曾漏改其中一個常數，
+// 人工比對很容易漏改其中一個常數，
 // 造成正式版打到測試版後端、全面 Unauthorized。
 //
 // 目前状态（scaffold 階段）：GAS scriptId / Drive 根資料夾 ID / 部署 URL 都還是
@@ -105,14 +105,14 @@ for (const pair of PAIRS) {
     continue;
   }
   if (prodVal === devVal) {
-    console.error(`✗ [${pair.label}] prod 與 dev 相同值——這正是 scc-infosys 2026-07-03 事故的模式（漏改其中一個環境常數）：${prodVal}`);
+    console.error(`✗ [${pair.label}] prod 與 dev 相同值——漏改其中一個環境常數：${prodVal}`);
     failed = true;
     continue;
   }
   console.log(`✓ [${pair.label}] prod=${prodVal} dev=${devVal}（相異，正確）`);
 }
 
-// CLIENT_ID：prod/dev 預期「相同」（同一個 GCP OAuth Client，沿用 scc-infosys 的設定），
+// CLIENT_ID：prod/dev 預期「相同」（同一個 GCP OAuth Client），
 // 只檢查不是 placeholder、且兩邊一致，不比對相異。
 {
   const prodHtml = load('index.html');

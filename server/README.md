@@ -67,8 +67,7 @@ sudo systemctl enable --now scc-tutorsys-dev.service
   輸出 `PUBLIC_DIR/login.html`。前端有更新（改了 `dev/index.html`）後要重跑。
 - `server/scripts/create-user.js <email> <password> [name]` — 建立/更新本地登入帳號。
 - `server/scripts/import-drive.js --src <exportDir> [--wipe]` — 一次性匯入舊 Drive 匯出
-  資料（`manifest.jsonl` + `content/<id>` 格式，比照 scc-infosys
-  `scripts/export-drive-tree.mjs` 的輸出）。
+  資料（`manifest.jsonl` + `content/<id>` 格式，見檔頭說明）。
 - `server/scripts/smoke.mjs` — 自足冒煙測試，`node server/scripts/smoke.mjs`，
   綠燈 exit 0。不依賴任何已部署的實例，會自己起暫存伺服器測完就關掉。
 - `server/scripts/backup.js` — 備份 `DATA_DIR` 整目錄成 tar.gz（打包後 `tar -tzf` 驗證、

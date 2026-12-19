@@ -1349,7 +1349,7 @@ await flow('H', async () => {
     const saved = await page.evaluate((k) => JSON.parse(localStorage.getItem(k) || '{}'), 'tutor_colw_' + ROOT_FOLDER_ID);
     evid['H-colwidths-saved'] = JSON.stringify(saved);
     expect(saved.deptAsstColWidths && Number(saved.deptAsstColWidths['3']) > 0, '欄寬沒寫進 localStorage：' + JSON.stringify(saved));
-    // 篩選器會整個重畫表格：偏好要在重畫後自己套回去（infosys 那邊漏掉這步等於沒存）
+    // 篩選器會整個重畫表格：偏好要在重畫後自己套回去（漏掉這步等於沒存）
     await page.selectOption('#deptasst-filter-college', '農學院');
     await page.locator('#deptasst-table').waitFor({ timeout: 5000 });
     const redrawn = await page.locator('#deptasst-table thead th[data-col="3"]').boundingBox();
